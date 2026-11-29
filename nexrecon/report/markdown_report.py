@@ -8,7 +8,8 @@ from collections import Counter
 from pathlib import Path
 
 from ..auth import redact_text
-from ..models import SEVERITY_RANK, HostResult, ScanResult, Severity
+from ..models import SEVERITY_RANK, CveIntel, HostResult, ScanResult, Severity
+from ..modules import cve_intel as cve_intel_mod
 from ..modules import posture
 
 _SEVERITY_ICON = {
@@ -20,7 +21,7 @@ _SEVERITY_ICON = {
 }
 
 
-def _host_section(host: HostResult) -> str:
+def _host_section(host: HostResult, cve_intel: dict[str, CveIntel]) -> str:
     lines = [f"### {host.hostname}", ""]
     lines.append(f"**Score de postura:** {host.score}/100\n")
 
@@ -33,13 +34,32 @@ def _host_section(host: HostResult) -> str:
     if host.waf:
         lines.append(f"**WAF detectado:** {host.waf}\n")
 
+    if host.tls:
+        days = host.tls.get("days_left")
+        estado = (
+            "⚠️ CADUCADO" if days is not None and days < 0
+            else f"caduca en {days} día(s)" if days is not None else "sin fecha de caducidad"
+        )
+        firmado = " ⚠️ autofirmado" if host.tls.get("self_signed") else ""
+        lines.append(f"**Certificado TLS:** {estado}{firmado}\n")
+
     if host.vulns:
         lines.append("**Vulnerabilidades por versión:**\n")
         for vuln in host.vulns:
             source_tag = f" `[{vuln.source.upper()}]`"
             cvss_tag = f" — CVSS: {vuln.cvss}" if vuln.cvss else ""
+            # Prioridad (EPSS/KEV): un vuln.cve puede traer varios CVEs
+            # separados por coma; se muestra la etiqueta del primero que
+            # tengamos en cve_intel (normalmente coinciden en severidad).
+            priority_tag = ""
+            for cve_part in vuln.cve.split(","):
+                intel = cve_intel.get(cve_part.strip().upper())
+                if intel:
+                    label = cve_intel_mod.priority_label(intel)
+                    priority_tag = f" — {label}" if label else ""
+                    break
             lines.append(f"- **{vuln.cve}**{source_tag} — {vuln.technology} {vuln.detected_version} "
-                         f"(corregido en {vuln.fixed_in}){cvss_tag}")
+                         f"(corregido en {vuln.fixed_in}){cvss_tag}{priority_tag}")
             if vuln.description:
                 lines.append(f"  {vuln.description}")
             if vuln.reference:
@@ -52,8 +72,9 @@ def _host_section(host: HostResult) -> str:
             "_Nota: \"Vulnerabilidades por versión\" (arriba) es exclusivamente "
             "VULN_DB; esta lista mezcla el resto de módulos (cabeceras, cookies, "
             "WAF, CORS, DNS/AXFR, fuzzing, descubrimiento de endpoints (incluye secretos "
-            "filtrados en JS), sondas activas (incluye open redirect/LFI), searchsploit, "
-            "OSV.dev, subdomain takeover y nuclei si se usó --nuclei/--deep), "
+            "filtrados en JS), descubrimiento de API, sondas activas (incluye open "
+            "redirect/LFI), searchsploit, OSV.dev, subdomain takeover y nuclei si se usó "
+            "--nuclei/--deep), "
             "identificados entre corchetes._\n"
         )
         for finding in sorted(host.findings,
@@ -156,6 +177,27 @@ def _executive_summary(result: ScanResult, limit: int = 5) -> list[str]:
     return lines
 
 
+def _cve_priority_section(result: ScanResult) -> list[str]:
+    """Tabla "arreglar primero": KEV (explotación activa confirmada)
+    antes que nada, luego EPSS descendente. Es priorización, no severidad
+    — un CVE puede salir aquí arriba con severidad MEDIUM si KEV lo marca
+    como explotado, y eso es exactamente el punto."""
+    if not result.cve_intel:
+        return []
+
+    lines = ["## Priorización de CVEs (EPSS + CISA KEV)", ""]
+    lines.append("| CVE | EPSS | Percentil | KEV | Severidad |")
+    lines.append("|---|---|---|---|---|")
+    for cve, intel in cve_intel_mod.priority_order(result):
+        epss_cell = f"{intel.epss:.1%}" if intel.epss is not None else "—"
+        pct_cell = f"{intel.percentile:.0%}" if intel.percentile is not None else "—"
+        kev_cell = "🔥 sí" + (" (ransomware)" if intel.kev_ransomware else "") if intel.kev else "no"
+        sev_cell = cve_intel_mod.related_severity(result, cve)
+        lines.append(f"| {cve} | {epss_cell} | {pct_cell} | {kev_cell} | {sev_cell} |")
+    lines += ["", "---", ""]
+    return lines
+
+
 def to_markdown(result: ScanResult) -> str:
     parts = [
         f"# Reporte de reconocimiento — {result.target}",
@@ -183,6 +225,7 @@ def to_markdown(result: ScanResult) -> str:
     ]
 
     parts += _executive_summary(result)
+    parts += _cve_priority_section(result)
 
     if result.whois_raw:
         parts += ["## Fase 1 — Reconocimiento pasivo", "", "### WHOIS", "```",
@@ -238,6 +281,11 @@ def to_markdown(result: ScanResult) -> str:
                     f"- ⚠️ CDN/Proxy detectado: **{intel.cdn_provider}** — "
                     "la IP real del servidor de origen puede diferir de esta."
                 )
+            if intel.ptr:
+                parts.append(f"- PTR (reverse DNS): `{intel.ptr}`")
+            if intel.asn:
+                org_note = f" — {intel.asn_org}" if intel.asn_org else ""
+                parts.append(f"- ASN: {intel.asn}{org_note}")
             if intel.shodan_ports:
                 parts.append(f"- Puertos (Shodan): {', '.join(map(str, intel.shodan_ports))}")
             if intel.shodan_cves:
@@ -251,7 +299,7 @@ def to_markdown(result: ScanResult) -> str:
 
     parts += ["---", "", "## Fase 2 — Reconocimiento activo", ""]
     for host in result.hosts.values():
-        parts.append(_host_section(host))
+        parts.append(_host_section(host, result.cve_intel))
         parts.append("---\n")
 
     # robots.txt pertenece al host raíz: va dentro de la Fase 2, no

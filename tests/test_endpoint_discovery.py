@@ -184,3 +184,120 @@ def test_discover_scans_js_for_secrets_end_to_end():
     host = HostResult(hostname="t.example")
     findings = ed.discover(client, host, BASE)
     assert any("AWS" in f.title for f in findings)
+
+
+def test_db_connection_string_with_credentials_is_certain_critical():
+    js = 'const uri = "mongodb+srv://admin:S3cr3tPass@cluster0.mongodb.net/prod";'
+    findings = ed.scan_js_secrets(js, "https://t.example/app.js", set())
+    assert len(findings) == 1
+    assert findings[0].severity.value == "critical" and findings[0].confidence.value == "certain"
+    assert "S3cr3tPass" not in findings[0].detail
+
+
+def test_basic_auth_in_url_detected():
+    js = 'fetch("https://svc_user:svc_pw_123@internal-api.t.example/status");'
+    findings = ed.scan_js_secrets(js, "https://t.example/app.js", set())
+    assert any("Basic Auth" in f.title for f in findings)
+
+
+def test_slack_webhook_url_detected():
+    fake_webhook = "https://hooks.slack.com/services/" + "T" + "1" * 8 + "/" + "B" + "2" * 8 + "/" + "a" * 24
+    js = f'const hook = "{fake_webhook}";'
+    findings = ed.scan_js_secrets(js, "https://t.example/app.js", set())
+    assert any("Slack Webhook" in f.title and f.confidence.value == "certain" for f in findings)
+
+
+def test_discord_webhook_url_detected():
+    js = 'const hook = "https://discord.com/api/webhooks/123456789012345678/abcDEF-ghiJKL_mno";'
+    findings = ed.scan_js_secrets(js, "https://t.example/app.js", set())
+    assert any("Discord Webhook" in f.title for f in findings)
+
+
+def test_sendgrid_key_detected():
+    fake_key = "SG." + "a" * 22 + "." + "b" * 43
+    js = f'const k = "{fake_key}";'
+    findings = ed.scan_js_secrets(js, "https://t.example/app.js", set())
+    assert any("SendGrid" in f.title for f in findings)
+
+
+def test_npm_token_detected():
+    fake_token = "npm_" + "a1B2c3" * 6
+    js = f'const t = "{fake_token}";'
+    findings = ed.scan_js_secrets(js, "https://t.example/app.js", set())
+    assert any("NPM" in f.title for f in findings)
+
+
+def test_shopify_token_detected():
+    fake_token = "shpat_" + "ab12cd34" * 4
+    js = f'const t = "{fake_token}";'
+    findings = ed.scan_js_secrets(js, "https://t.example/app.js", set())
+    assert any("Shopify" in f.title for f in findings)
+
+
+def test_hardcoded_bearer_header_detected():
+    js = 'headers["Authorization"] = "Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.secretpart";'
+    findings = ed.scan_js_secrets(js, "https://t.example/app.js", set())
+    assert any("Bearer" in f.title for f in findings)
+
+
+# -------------------------------------------------------------- sitemap.xml
+
+URLSET_XML = """<?xml version="1.0" encoding="UTF-8"?>
+<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+  <url><loc>https://t.example/</loc></url>
+  <url><loc>https://t.example/productos</loc></url>
+  <url><loc>https://t.example/admin/panel</loc></url>
+  <url><loc>https://other.com/no-mismo-host</loc></url>
+</urlset>"""
+
+SITEMAP_INDEX_XML = """<?xml version="1.0" encoding="UTF-8"?>
+<sitemapindex xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+  <sitemap><loc>https://t.example/sitemap-productos.xml</loc></sitemap>
+</sitemapindex>"""
+
+
+def test_discover_sitemap_urls_from_default_path():
+    client = FakeClient({BASE + "/sitemap.xml": URLSET_XML})
+    urls, sensitive = ed.discover_sitemap_urls(client, BASE)
+    assert BASE + "/productos" in urls
+    assert BASE + "/admin/panel" in urls
+    assert not any("other.com" in u for u in urls)  # nunca de otro host
+    assert sensitive == [BASE + "/admin/panel"]
+
+
+def test_discover_sitemap_urls_follows_robots_directive_and_index():
+    client = FakeClient({
+        BASE + "/robots.txt": f"User-agent: *\nSitemap: {BASE}/sitemap-index.xml\n",
+        BASE + "/sitemap-index.xml": SITEMAP_INDEX_XML,
+        BASE + "/sitemap-productos.xml": URLSET_XML,
+    })
+    urls, _ = ed.discover_sitemap_urls(client, BASE)
+    assert BASE + "/productos" in urls
+
+
+def test_discover_sitemap_urls_empty_when_nothing_found():
+    client = FakeClient({})
+    urls, sensitive = ed.discover_sitemap_urls(client, BASE)
+    assert urls == [] and sensitive == []
+
+
+def test_discover_sitemap_urls_tolerates_malformed_xml():
+    # ni un XML válido (unclosed tag + '&' sin escapar): fuerza ET.ParseError,
+    # no solo "sin coincidencias" — ambos deben acabar en lista vacía, no en excepción.
+    client = FakeClient({BASE + "/sitemap.xml": "<urlset><url<<>&broken"})
+    urls, sensitive = ed.discover_sitemap_urls(client, BASE)
+    assert urls == [] and sensitive == []
+
+
+def test_discover_feeds_sitemap_pages_into_page_scan():
+    client = FakeClient({
+        BASE: HTML,
+        BASE + "/sitemap.xml": """<?xml version="1.0"?>
+<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+  <url><loc>{0}/secret-page</loc></url>
+</urlset>""".format(BASE),
+        BASE + "/secret-page": '<form action="/hidden-form"><input name="x"></form>',
+    })
+    host = HostResult(hostname="t.example")
+    ed.discover(client, host, BASE)
+    assert any(ep.url == BASE + "/hidden-form" for ep in host.endpoints)

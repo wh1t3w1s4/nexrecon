@@ -82,6 +82,34 @@ OSV_ECOSYSTEM_MAP: dict[str, tuple[str, str]] = {
     # ampliable: PyPI (django, flask), Packagist, etc.
 }
 
+# EPSS + CISA KEV: capa de PRIORIZACIÓN encima de la severidad (no la
+# sustituye). EPSS da la probabilidad de explotación en 30 días; KEV dice
+# si YA hay explotación activa conocida. Ambas son APIs públicas de
+# terceros — nunca reciben la cookie de auth (el scoping de HttpClient ya
+# lo garantiza) y cualquier fallo deja la priorización parcial/vacía, sin
+# romper el escaneo.
+EPSS_API_URL = "https://api.first.org/data/v1/epss"
+KEV_FEED_URL = "https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json"
+CVE_INTEL_ENABLED = os.environ.get("NEXRECON_CVE_INTEL", "1") != "0"
+CVE_INTEL_TIMEOUT = int(os.environ.get("NEXRECON_CVE_INTEL_TIMEOUT", "20"))
+EPSS_CHUNK = 60    # nº de CVEs por petición a EPSS (la API acepta cve= separado por comas)
+EPSS_HIGH = 0.5    # umbral para marcar "EPSS alto" en el reporte
+
+# Descubrimiento de superficie de API: gate barato (unas pocas peticiones)
+# antes de pagar el fuzz completo de api-endpoints.txt (~300 líneas, rápido
+# igualmente). Las entradas de esa wordlist YA empiezan por "api/" — ver
+# nexrecon/modules/api_discovery.py para el porqué del anclaje en la raíz.
+WORDLIST_API = os.environ.get(
+    "NEXRECON_WORDLIST_API", "/usr/share/seclists/Discovery/Web-Content/api/api-endpoints.txt"
+)
+API_FUZZ_MAX_SECONDS = int(os.environ.get("NEXRECON_API_FUZZ_MAX_SECONDS", "60"))
+API_PROBE_PATHS = ("api", "api/v1", "api/v2", "rest")
+# Palabras en una ruta de API que la hacen interesante por sí sola.
+API_SENSITIVE_HINTS = (
+    "user", "admin", "token", "key", "secret", "internal",
+    "debug", "config", "swagger", "openapi", "graphql", "account",
+)
+
 USER_AGENTS = [
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Safari/605.1.15",

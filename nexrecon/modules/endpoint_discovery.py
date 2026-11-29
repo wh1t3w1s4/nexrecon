@@ -14,12 +14,16 @@ Reglas del diseño:
   devuelven su index.html para cualquier ruta (falso positivo clásico).
 - El primer filtro de rutas JS no será perfecto; las constantes de ruido
   están arriba para ajustarlas con práctica real.
+- sitemap.xml (+ `Sitemap:` de robots.txt, + un nivel de sitemap index)
+  es una fuente de páginas candidatas de más calidad que adivinar con
+  wordlists: si el sitio lo publica, es su propia lista de páginas reales.
 """
 from __future__ import annotations
 
 import json
 import math
 import re
+import xml.etree.ElementTree as ET
 from collections import Counter
 from dataclasses import dataclass
 from urllib.parse import parse_qsl, urldefrag, urljoin, urlparse
@@ -31,10 +35,15 @@ from ..models import Confidence, Endpoint, Finding, HostResult, Severity
 
 MODULE_NAME = "endpoint_discovery"
 
-MAX_PAGES = 20
+# 30 en vez de 20: ahora compiten por el mismo tope las páginas de fuzzing
+# Y las de sitemap.xml (ver MAX_SITEMAP_URLS); se sube un poco el límite
+# para no desplazar del todo a uno de los dos.
+MAX_PAGES = 30
 MAX_SCRIPTS = 15
 MAX_ENDPOINTS = 300
 MAX_JS_CHARS = 3_000_000
+MAX_SITEMAP_URLS = 15
+MAX_SITEMAP_INDEX_ENTRIES = 5  # nº de sub-sitemaps a seguir si sitemap.xml es un índice
 
 _STATIC_EXT = (
     ".png", ".jpg", ".jpeg", ".gif", ".svg", ".ico", ".webp", ".avif", ".bmp",
@@ -102,6 +111,42 @@ _SECRET_PATTERNS: list[SecretPattern] = [
         ),
         Severity.MEDIUM, Confidence.TENTATIVE,
     ),
+    # --- ampliación: credenciales embebidas en URLs/cadenas de conexión ---
+    SecretPattern(
+        "Cadena de conexión a BD con credenciales",
+        re.compile(r"\b(?:mongodb(?:\+srv)?|postgres(?:ql)?|mysql|redis|amqp):\/\/[^:\s'\"]+:[^@\s'\"]+@[^\s'\"]+",
+                   re.IGNORECASE),
+        Severity.CRITICAL, Confidence.CERTAIN),
+    SecretPattern(
+        "Credenciales embebidas en URL (Basic Auth)",
+        re.compile(r"https?:\/\/[^\s:/@'\"]+:[^\s:/@'\"]+@[^\s'\"]+"),
+        Severity.HIGH, Confidence.CERTAIN),
+    # --- ampliación: tokens de servicios adicionales ---
+    SecretPattern("Slack Webhook URL",
+                  re.compile(r"https://hooks\.slack\.com/services/T[0-9A-Za-z]+/B[0-9A-Za-z]+/[0-9A-Za-z]+"),
+                  Severity.MEDIUM, Confidence.CERTAIN),
+    SecretPattern("Discord Webhook URL",
+                  re.compile(r"https://discord(?:app)?\.com/api/webhooks/\d+/[\w-]+"),
+                  Severity.MEDIUM, Confidence.CERTAIN),
+    SecretPattern("SendGrid API Key",
+                  re.compile(r"\bSG\.[A-Za-z0-9_-]{22}\.[A-Za-z0-9_-]{43}\b"),
+                  Severity.HIGH, Confidence.CERTAIN),
+    SecretPattern("NPM Access Token",
+                  re.compile(r"\bnpm_[A-Za-z0-9]{36}\b"),
+                  Severity.HIGH, Confidence.CERTAIN),
+    SecretPattern("PyPI Upload Token",
+                  re.compile(r"\bpypi-AgEIcHlwaS5vcmc[A-Za-z0-9_-]{50,}\b"),
+                  Severity.HIGH, Confidence.CERTAIN),
+    SecretPattern("Shopify Access Token",
+                  re.compile(r"\bshpat_[a-fA-F0-9]{32}\b"),
+                  Severity.HIGH, Confidence.CERTAIN),
+    SecretPattern("Square Access Token",
+                  re.compile(r"\bsq0atp-[0-9A-Za-z\-_]{22}\b"),
+                  Severity.HIGH, Confidence.CERTAIN),
+    SecretPattern(
+        "Authorization Bearer hardcodeado",
+        re.compile(r"""(?i)authorization["'\]]{0,3}\s*[:=]\s*['"]Bearer\s+[A-Za-z0-9\-_.]{20,}['"]"""),
+        Severity.MEDIUM, Confidence.FIRM, "Puede ser un token de ejemplo/expirado."),
 ]
 
 _PLACEHOLDER_RE = re.compile(
@@ -323,8 +368,51 @@ def check_source_map(client: HttpClient, script_url: str, js: str, base_url: str
 
 # ----------------------------------------------------------- orquestación
 
-def _candidate_pages(host: HostResult, base_url: str) -> list[str]:
-    pages = [base_url]
+_SITEMAP_DIRECTIVE_RE = re.compile(r"(?im)^\s*sitemap:\s*(\S+)")
+_SITEMAP_SENSITIVE_HINTS = ("admin", "internal", "staging", "backup", "private", "debug", "dev-", "/dev/", "config")
+
+
+def discover_sitemap_urls(client: HttpClient, base_url: str) -> tuple[list[str], list[str]]:
+    """URLs listadas en sitemap.xml y en el/los `Sitemap:` de robots.txt
+    (siguiendo un nivel de sitemap index si lo hay). Devuelve
+    (urls_del_mismo_host, rutas_con_pinta_sensible) — lo segundo solo
+    para generar un Finding si el propio mapa ya revela rutas de
+    administración/backup que ni el fuzzing había encontrado.
+    """
+    seeds = [f"{base_url}/sitemap.xml"]
+    robots = client.get(f"{base_url}/robots.txt")
+    if robots.ok and robots.status_code == 200:
+        seeds += _SITEMAP_DIRECTIVE_RE.findall(robots.text)
+
+    found: list[str] = []
+    seen_sitemaps: set[str] = set()
+    queue = list(dict.fromkeys(seeds))[:MAX_SITEMAP_INDEX_ENTRIES]
+
+    while queue and len(found) < MAX_SITEMAP_URLS:
+        sm_url = queue.pop(0)
+        if sm_url in seen_sitemaps or not _same_host(sm_url, base_url):
+            continue
+        seen_sitemaps.add(sm_url)
+        res = client.get(sm_url)
+        if not res.ok or res.status_code != 200:
+            continue
+        try:
+            root = ET.fromstring(res.text)
+        except ET.ParseError:
+            continue
+        locs = [el.text.strip() for el in root.iter() if el.tag.rsplit("}", 1)[-1] == "loc" and el.text]
+        if root.tag.rsplit("}", 1)[-1] == "sitemapindex":
+            queue += [loc for loc in locs if loc not in seen_sitemaps][:MAX_SITEMAP_INDEX_ENTRIES]
+        else:
+            found += [loc for loc in locs if _same_host(loc, base_url)]
+
+    found = list(dict.fromkeys(found))[:MAX_SITEMAP_URLS]
+    sensitive = [u for u in found if any(hint in u.lower() for hint in _SITEMAP_SENSITIVE_HINTS)]
+    return found, sensitive
+
+
+def _candidate_pages(host: HostResult, base_url: str, sitemap_pages: list[str] = ()) -> list[str]:
+    pages = [base_url, *sitemap_pages]
     for hit in host.directories_clean:
         if hit.status == 200 and _same_host(hit.url, base_url) and not _is_static(urlparse(hit.url).path):
             pages.append(hit.url)
@@ -341,8 +429,16 @@ def discover(client: HttpClient, host: HostResult, base_url: str) -> list[Findin
         if len(seen) < MAX_ENDPOINTS:
             seen.setdefault(ep.key, ep)
 
+    sitemap_pages, sensitive_sitemap = discover_sitemap_urls(client, base_url)
+    if sensitive_sitemap:
+        findings.append(Finding(
+            "sitemap.xml expone rutas con pinta sensible", Severity.LOW,
+            detail=f"{len(sensitive_sitemap)} ruta(s): {', '.join(sensitive_sitemap[:10])}",
+            module=MODULE_NAME, confidence=Confidence.TENTATIVE,
+        ))
+
     scripts: list[str] = []
-    for page in _candidate_pages(host, base_url):
+    for page in _candidate_pages(host, base_url, sitemap_pages):
         res = client.get(page)
         if not res.ok or res.status_code != 200 or not _is_html(res):
             continue

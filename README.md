@@ -33,10 +33,15 @@ python3 -m nexrecon.cli ejemplo.com
 | `--active-probes` | Sondas de DETECCIÓN activa (SQLi/XSS/SSTI/IDOR/SSRF/open redirect/LFI) sobre los endpoints descubiertos. Nunca por defecto; eje independiente de `-d/--deep`. Solo sobre el dominio raíz, nunca por subdominio. Ningún hallazgo se marca como explotado, solo como señal a verificar manualmente |
 | `--param "URL?PARAM="` | Modo manual de `--active-probes`: apunta solo a esa URL/parámetro en vez de usar los endpoints descubiertos automáticamente. Implica `--active-probes` |
 | `--no-osv` | Desactiva la consulta a OSV.dev (API pública externa). Útil en redes air-gapped/offline |
+| `--no-cve-intel` | Desactiva la priorización por EPSS/CISA KEV (APIs públicas externas) |
+| `--no-api-fuzz` | Desactiva el fuzz de superficie de API (api-endpoints.txt) |
 
 ## Qué incluye ya
 
-- Fase 1: WHOIS, DNS (A/MX/NS/TXT/SOA/CNAME/CAA con interpretación), IP + Shodan InternetDB.
+- Fase 1: WHOIS, DNS (A/MX/NS/TXT/SOA/CNAME/CAA con interpretación), IP +
+  Shodan InternetDB, reverse DNS (PTR) y ASN/organización vía DNS de Team
+  Cymru (sin API key), SPF/DMARC (registro ausente, permisivo o solo en
+  modo monitorización).
 - Fase 2: protocolo, whatweb + VULN_DB, cabeceras/cookies con `Finding` tipados,
   WAF, WordPress/wpscan, fuzzing con filtrado de ruido vía `Counter`, bypass
   de 403 en paralelo, robots.txt, subdominios (subfinder + crt.sh + scraping
@@ -48,10 +53,12 @@ python3 -m nexrecon.cli ejemplo.com
   para tecnologías con ecosistema conocido (npm: jQuery, Bootstrap, Lodash,
   React, Vue...); aumenta a `VULN_DB`, no lo sustituye.
 - Descubrimiento de endpoints: formularios HTML, enlaces con query, JS
-  propio del host (nunca de terceros), detección de `.js.map` expuestos y
+  propio del host (nunca de terceros), páginas listadas en sitemap.xml
+  (+ `Sitemap:` de robots.txt), detección de `.js.map` expuestos y
   escaneo de secretos filtrados en los bundles JS (claves AWS/GitHub/Slack/
-  Stripe, JWTs, bloques de clave privada, genéricos por entropía), con los
-  valores siempre enmascarados en el reporte.
+  Discord/SendGrid/NPM/Shopify/Square, Stripe, JWTs, cadenas de conexión a
+  BD y credenciales embebidas en URLs, bloques de clave privada, genéricos
+  por entropía), con los valores siempre enmascarados en el reporte.
 - Verificación activa de subdomain takeover: confirma (no solo anota) los
   CNAME colgantes sobre proveedores conocidos (GitHub Pages, S3, Heroku,
   Azure, Fastly, Shopify, Zendesk...).
@@ -64,8 +71,18 @@ python3 -m nexrecon.cli ejemplo.com
   y candidatos a SSRF sobre los endpoints descubiertos.
 - Modelo de confianza (`Confidence`: certain/firm/tentative) independiente
   de la severidad en cada hallazgo, que modula el score de postura.
+- Priorización de CVEs vía EPSS (FIRST.org) y CISA KEV (`--no-cve-intel`
+  para desactivarlo): orden "arreglar primero" — explotación activa
+  confirmada (KEV) antes que nada, luego probabilidad de explotación
+  (EPSS) descendente, independiente de la severidad.
+- Descubrimiento de superficie de API (`--no-api-fuzz` para desactivarlo):
+  gate barato antes de fuzzear con `api-endpoints.txt`; detecta rutas
+  sensibles por nombre y candidatos a control de acceso roto.
+- Certificado TLS leído en vivo (no vía crt.sh): caducidad, autofirma y
+  nombres adicionales (SAN) — sobre el dominio raíz y cada subdominio.
 - Integración opcional con `nuclei` (`--nuclei`/`-d`).
-- Export a Markdown y JSON.
+- Export a Markdown, JSON y HTML autocontenido (sin red, funciona offline)
+  con filtro de severidad, búsqueda y tema claro/oscuro automático.
 - Feedback en vivo (spinners `rich.status()`) en cada paso largo del host
   raíz: whatweb, cabeceras, WAF, wpscan, fuzzing, bypass de 403, sondas
   activas — para que nunca parezca "colgado" durante varios minutos sin

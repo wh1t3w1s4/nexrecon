@@ -110,9 +110,18 @@ class HttpClient:
         if headers:
             req_headers.update(headers)
         try:
+            # `verify=False` explícito en CADA petición, no solo al crear la
+            # sesión (`session.verify = False` más arriba): si el entorno
+            # tiene `REQUESTS_CA_BUNDLE`/`CURL_CA_BUNDLE` definida (habitual
+            # en redes corporativas/VPN con CA propia), `requests` ignora
+            # `session.verify` y vuelve a activar la verificación en cada
+            # llamada salvo que se pase `verify=` explícito aquí — y
+            # verificar certificados es justo lo que NO queremos: muchos de
+            # los targets (labs, entornos internos) usan certificados
+            # autofirmados o de una CA que no está en el almacén del sistema.
             resp = self._session().request(
                 method, url, params=params, data=data, json=json_body, headers=req_headers,
-                allow_redirects=allow_redirects, timeout=timeout or self.timeout,
+                allow_redirects=allow_redirects, timeout=timeout or self.timeout, verify=False,
             )
             try:
                 set_cookie = resp.raw.headers.getlist("Set-Cookie")

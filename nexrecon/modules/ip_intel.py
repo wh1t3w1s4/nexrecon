@@ -1,6 +1,9 @@
 """Inteligencia sobre IPs: whois del dominio, tu script `ipinfo` propio
-(geolocalización + detección de hosting/CDN), y Shodan InternetDB
-(endpoint gratuito, sin API key ni créditos, dato pasivo por IP).
+(geolocalización + detección de hosting/CDN), Shodan InternetDB
+(endpoint gratuito, sin API key ni créditos, dato pasivo por IP), reverse
+DNS (PTR) y ASN/organización vía el truco de DNS de Team Cymru — estos
+dos últimos sin API key, al estilo de las consultas "IP info"/"ASN
+lookup" de viewdns.info pero sin depender de un tercero de pago.
 
 `ipinfo` sigue siendo tu script propio — se invoca vía subprocess porque
 la lógica de geolocalización ya la tienes resuelta ahí y no aporta nada
@@ -13,8 +16,11 @@ import json
 import re
 import subprocess
 
+import dns.resolver
+
 from ..http_client import HttpClient
 from ..models import IpIntel
+from . import dns_recon
 
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
 _HOSTING_RE = re.compile(r"Hosting\s*/\s*Datacenter\s+(\S+)", re.IGNORECASE)
@@ -82,6 +88,33 @@ def parse_cdn(raw: str) -> str | None:
     return value
 
 
+def query_asn(ip: str, timeout: float = 5.0) -> dict | None:
+    """ASN + organización vía el truco de DNS de Team Cymru (TXT sobre el
+    IP con los octetos invertidos) — sin API key ni cuenta, el mismo
+    origen de datos que `whois -h whois.cymru.com`. Como viewdns.info con
+    su "IP location"/"ASN lookup" pero sin depender de un tercero de pago.
+    Solo IPv4 (el truco de Cymru para IPv6 usa un formato de nombre
+    distinto, no cubierto aquí).
+    """
+    parts = ip.split(".")
+    if len(parts) != 4:
+        return None
+    try:
+        reversed_ip = ".".join(reversed(parts))
+        origin = dns.resolver.resolve(f"{reversed_ip}.origin.asn.cymru.com", "TXT", lifetime=timeout)
+        fields = [f.strip() for f in b"".join(origin[0].strings).decode("utf-8", "replace").split("|")]
+        asn_num = fields[0].split()[0]  # puede haber varios ASN separados por espacio; se usa el primero
+        name_answer = dns.resolver.resolve(f"AS{asn_num}.asn.cymru.com", "TXT", lifetime=timeout)
+        name_fields = [f.strip() for f in b"".join(name_answer[0].strings).decode("utf-8", "replace").split("|")]
+        return {
+            "asn": f"AS{asn_num}",
+            "country": fields[2] if len(fields) > 2 else "",
+            "org": name_fields[-1] if name_fields else "",
+        }
+    except Exception:
+        return None
+
+
 def query_internetdb(client: HttpClient, ip: str) -> IpIntel:
     intel = IpIntel(ip=ip)
     result = client.get(f"https://internetdb.shodan.io/{ip}", timeout=10)
@@ -112,4 +145,9 @@ def gather_ip_intel(client: HttpClient, ip: str) -> IpIntel:
     intel.ipinfo_summary = raw
     intel.is_hosting = parse_hosting(raw)
     intel.cdn_provider = parse_cdn(raw)
+    intel.ptr = dns_recon.reverse_dns(ip)
+    asn_info = query_asn(ip)
+    if asn_info:
+        intel.asn = asn_info["asn"]
+        intel.asn_org = asn_info["org"]
     return intel

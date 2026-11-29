@@ -16,6 +16,7 @@ import sys
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 from pathlib import Path
+from urllib.parse import urlparse
 
 from rich.console import Console
 from rich.table import Table
@@ -26,8 +27,10 @@ from .http_client import HttpClient
 from .models import Endpoint, HostResult, ScanResult, Severity
 from .modules import (
     active_probes,
+    api_discovery,
     bypass403,
     cors,
+    cve_intel,
     dns_recon,
     endpoint_discovery,
     fingerprint,
@@ -40,16 +43,17 @@ from .modules import (
     searchsploit_scan,
     subdomains,
     takeover,
+    tls_intel,
     vuln_db,
     waf_wordpress,
 )
-from .report import json_report, markdown_report
+from .report import html_report, json_report, markdown_report
 
 console = Console()
 
 
 def print_banner() -> None:
-    console.print("[bold cyan]Nexrecon[/bold cyan] [yellow]v0.3.0[/yellow] — by w1s4\n")
+    console.print("[bold cyan]Nexrecon[/bold cyan] [yellow]v0.4.0[/yellow] — by w1s4\n")
 
 
 def detect_protocol(client: HttpClient, domain: str) -> str | None:
@@ -124,13 +128,20 @@ def run_phase1(client: HttpClient, result: ScanResult, subdomain_mode: bool) -> 
                 else "sin determinar"
             )
             cdn_note = f" — CDN: {intel.cdn_provider}" if intel.cdn_provider else ""
-            console.print(f"[dim]  {intel.ip}: {hosting_label}{cdn_note}[/dim]")
+            extra_bits = []
+            if intel.ptr:
+                extra_bits.append(f"PTR: {intel.ptr}")
+            if intel.asn:
+                extra_bits.append(intel.asn + (f" ({intel.asn_org})" if intel.asn_org else ""))
+            extra_note = f" — {', '.join(extra_bits)}" if extra_bits else ""
+            console.print(f"[dim]  {intel.ip}: {hosting_label}{cdn_note}{extra_note}[/dim]")
 
 
 def evaluate_host(client: HttpClient, hostname: str, protocol: str | None = None,
                   run_fuzzing: bool = True, verbose: bool = True,
                   deep: bool = False, use_nuclei: bool = False,
-                  active_probes_on: bool = False, manual_param: Endpoint | None = None) -> HostResult:
+                  active_probes_on: bool = False, manual_param: Endpoint | None = None,
+                  api_fuzz_on: bool = True) -> HostResult:
     """Ejecuta todos los módulos de Fase 2 contra un host.
 
     `protocol=None` hace que se detecte por host: un subdominio puede
@@ -222,6 +233,26 @@ def evaluate_host(client: HttpClient, hostname: str, protocol: str | None = None
     host.waf = step("Detectando WAF", waf_wordpress.detect_waf, base_url)
     if verbose:
         console.print("[green][+] WAF:[/green]", host.waf or "no detectado")
+
+    if protocol == "https":
+        # `hostname` puede incluir puerto (p. ej. "target.com:8443"); socket
+        # necesita host y puerto por separado, así que se reaprovecha el
+        # parseo de `base_url` en vez de asumir que `hostname` es un host puro.
+        tls_host = urlparse(base_url).hostname or hostname
+        tls_port = urlparse(base_url).port or 443
+        cert = step("Leyendo certificado TLS", tls_intel.fetch_certificate, tls_host, tls_port)
+        if cert:
+            host.tls = cert
+            tls_findings = tls_intel.cert_findings(tls_host, cert)
+            host.findings.extend(tls_findings)
+            if verbose:
+                days = cert.get("days_left")
+                estado = (
+                    "[bold red]CADUCADO[/bold red]" if days is not None and days < 0
+                    else f"caduca en {days}d" if days is not None else "sin fecha de caducidad"
+                )
+                firmado = " [yellow](autofirmado)[/yellow]" if cert.get("self_signed") else ""
+                console.print(f"[green][+] Certificado TLS:[/green] {estado}{firmado}")
 
     if waf_wordpress.is_wordpress(ww_output):
         if not waf_wordpress.wpscan_available():
@@ -426,12 +457,23 @@ def evaluate_host(client: HttpClient, hostname: str, protocol: str | None = None
                         f"para intentar bypass automático[/dim]"
                     )
 
-    # Solo lectura (tope de ~35 GET): formularios, enlaces con query y JS propio.
+    # Solo lectura (tope de ~55 GET): formularios, enlaces con query, JS propio
+    # y páginas listadas en sitemap.xml.
     disc_findings = step(
         "Descubriendo endpoints (formularios, enlaces, JS propio)",
         endpoint_discovery.discover, client, host, base_url,
     )
     host.findings.extend(disc_findings)
+
+    if run_fuzzing and api_fuzz_on:
+        api_findings = step(
+            "Descubriendo superficie de API",
+            api_discovery.discover, client, host, base_url, cookie_header,
+        )
+        host.findings.extend(api_findings)
+        if verbose and api_findings:
+            console.print(f"[red][!] API: {len(api_findings)} hallazgo(s)[/red]")
+
     if active_probes_on:
         if verbose:
             console.print("[bold yellow][!] active-probes: enviando payloads de detección...[/bold yellow]")
@@ -469,7 +511,8 @@ def evaluate_host(client: HttpClient, hostname: str, protocol: str | None = None
 
 def run_phase2(client: HttpClient, result: ScanResult, subdomain_mode: bool,
                deep: bool = False, use_nuclei: bool = False,
-               active_probes_on: bool = False, manual_param: Endpoint | None = None) -> None:
+               active_probes_on: bool = False, manual_param: Endpoint | None = None,
+               api_fuzz_on: bool = True) -> None:
     console.rule("[bold]Fase 2 — Reconocimiento activo[/bold]")
 
     protocol = detect_protocol(client, result.target)
@@ -480,7 +523,8 @@ def run_phase2(client: HttpClient, result: ScanResult, subdomain_mode: bool,
     console.print(f"[green][+] Protocolo detectado: {protocol}[/green]\n")
     root_host = evaluate_host(client, result.target, protocol,
                                deep=deep, use_nuclei=use_nuclei,
-                               active_probes_on=active_probes_on, manual_param=manual_param)
+                               active_probes_on=active_probes_on, manual_param=manual_param,
+                               api_fuzz_on=api_fuzz_on)
     result.hosts[result.target] = root_host
 
     if result.axfr_results:
@@ -492,6 +536,17 @@ def run_phase2(client: HttpClient, result: ScanResult, subdomain_mode: bool,
                 module="dns",
             )
         posture.compute_score(root_host)
+
+    if result.dns_records:
+        dmarc_record = dns_recon.query_dmarc(result.target)
+        mail_findings = [
+            f for f in (dns_recon.check_spf(result.dns_records), dns_recon.check_dmarc(dmarc_record)) if f
+        ]
+        if mail_findings:
+            root_host.findings.extend(mail_findings)
+            posture.compute_score(root_host)
+            for finding in mail_findings:
+                console.print(f"[yellow][!] {finding.title}[/yellow]")
 
     result.robots_paths = parse_robots(client, f"{protocol}://{result.target}")
 
@@ -565,7 +620,8 @@ def run_phase2(client: HttpClient, result: ScanResult, subdomain_mode: bool,
         ThreadPoolExecutor(max_workers=6) as pool,
     ):
         futures = {
-            pool.submit(evaluate_host, client, sub, None, True, False, deep, False): sub
+            pool.submit(evaluate_host, client, sub, None, True, False, deep, False,
+                       api_fuzz_on=api_fuzz_on): sub
             for sub in result.subdomains_alive
         }
         for future in as_completed(futures):
@@ -619,6 +675,10 @@ def build_argparser() -> argparse.ArgumentParser:
                               "Implícito con -d/--deep")
     parser.add_argument("--no-osv", action="store_true",
                          help="Desactiva la consulta a OSV.dev. Útil en redes air-gapped/offline")
+    parser.add_argument("--no-cve-intel", action="store_true",
+                         help="Desactiva la priorización por EPSS/CISA KEV")
+    parser.add_argument("--no-api-fuzz", action="store_true",
+                         help="Desactiva el fuzz de superficie de API (api-endpoints.txt)")
     parser.add_argument("--active-probes", action="store_true",
                          help="Sondas de detección activa (SQLi/XSS/SSTI/IDOR/SSRF/open "
                               "redirect/LFI). Nunca marca nada como explotado")
@@ -639,6 +699,7 @@ def write_reports(result: ScanResult, output_dir: str, secrets: list[str] | None
 
     markdown_report.write_markdown(result, outdir / "reporte_final.md", secrets)
     json_report.write_json(result, outdir / "reporte_final.json", secrets)
+    html_report.write_html(result, outdir / "reporte_final.html", secrets)
 
     # Mismo patrón que la versión bash: ficheros sueltos además del
     # reporte completo, para quien quiera un `cat`/`grep` rápido sin
@@ -652,7 +713,11 @@ def write_reports(result: ScanResult, output_dir: str, secrets: list[str] | None
     if root_host and root_host.wordpress and root_host.wordpress.get("raw"):
         (outdir / "wordpress.txt").write_text(root_host.wordpress["raw"], encoding="utf-8")
 
-    console.print(f"\n[green][+] Reporte guardado en: {outdir}[/green]")
+    console.print(
+        f"\n[green][+] Reporte guardado en: {outdir}[/green] "
+        "[dim](reporte_final.md / .json / .html)[/dim]"
+    )
+
 
 def render_summary(result: ScanResult) -> None:
     """Lo mínimo que quieres ver sin tener que abrir el reporte: IPs,
@@ -691,6 +756,14 @@ def render_summary(result: ScanResult) -> None:
             )
     else:
         console.print("\n[green]Sin hallazgos HIGH/CRITICAL[/green]")
+
+    priority = cve_intel.priority_order(result)[:5]
+    if priority:
+        console.print(f"\n[bold]Prioridad (EPSS/KEV) — top {len(priority)}:[/bold]")
+        for cve, intel in priority:
+            sev = cve_intel.related_severity(result, cve)
+            label = cve_intel.priority_label(intel)
+            console.print(f"  {cve} · {sev}" + (f" · {label}" if label else ""))
 
     if result.subdomains_alive:
         console.print(
@@ -749,7 +822,19 @@ def main() -> None:
         run_phase2(client, result, args.subdomain,
                    deep=args.deep, use_nuclei=args.nuclei or args.deep,
                    active_probes_on=args.active_probes or args.param is not None,
-                   manual_param=args.param)
+                   manual_param=args.param, api_fuzz_on=not args.no_api_fuzz)
+
+        if config.CVE_INTEL_ENABLED and not args.no_cve_intel:
+            console.rule("[bold]Priorización de CVEs (EPSS + CISA KEV)[/bold]")
+            cve_intel.enrich(client, result)
+            kev = [c for c in result.cve_intel.values() if c.kev]
+            if kev:
+                console.print(
+                    f"[bold red][!] {len(kev)} CVE(s) en el catálogo KEV — "
+                    "explotación activa conocida[/bold red]"
+                )
+            elif result.cve_intel:
+                console.print("[green][+] Ningún CVE del scan está en el catálogo KEV[/green]")
     except KeyboardInterrupt:
         console.print("\n[bold red][!] Interrumpido por el usuario[/bold red]")
         exit_code = 130

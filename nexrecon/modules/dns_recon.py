@@ -5,8 +5,11 @@ conocidos (SPF/DKIM/DMARC, takeovers, proveedores habituales).
 """
 from __future__ import annotations
 
+import re
+
 import dns.query
 import dns.resolver
+import dns.reversename
 import dns.zone
 
 from ..config import (
@@ -17,7 +20,7 @@ from ..config import (
     NS_PATTERNS,
     TXT_PATTERNS,
 )
-from ..models import DnsRecordSet
+from ..models import DnsRecordSet, Finding, Severity
 
 RECORD_TYPES = ["A", "MX", "NS", "TXT", "SOA", "CNAME", "CAA"]
 
@@ -90,6 +93,86 @@ def resolve_cname(hostname: str, timeout: float = 5.0) -> str | None:
         return str(answer[0].target).rstrip(".").lower()
     except Exception:
         return None
+
+
+def reverse_dns(ip: str, timeout: float = 5.0) -> str | None:
+    """PTR del IP (reverse DNS) — a veces revela el hostname real de
+    origen detrás de un CDN/proxy (p. ej. `ec2-...amazonaws.com` aunque
+    de cara a fuera solo se vea Cloudflare). None si no tiene PTR o falla
+    cualquier otra cosa: mismo patrón resiliente que el resto del módulo.
+    """
+    try:
+        rev_name = dns.reversename.from_address(ip)
+        answer = dns.resolver.resolve(rev_name, "PTR", lifetime=timeout)
+        return str(answer[0]).rstrip(".")
+    except Exception:
+        return None
+
+
+_SPF_ALL_RE = re.compile(r"([~+?-])all\b")
+
+
+def check_spf(dns_records: dict[str, DnsRecordSet]) -> Finding | None:
+    """SPF a partir del TXT ya descargado en `full_dns_recon` — sin
+    petición extra. `+all`/`?all` no rechazan nada: cualquiera puede
+    falsificar el remitente del dominio. `-all` (fail) es lo correcto;
+    `~all` (softfail) es razonable y no se marca."""
+    txt_values = dns_records.get("TXT", DnsRecordSet(record_type="TXT")).values
+    spf = next((v for v in txt_values if v.lower().startswith("v=spf1")), None)
+    if spf is None:
+        return Finding(
+            "Sin registro SPF", Severity.LOW,
+            "Cualquiera puede falsificar el remitente del dominio en el sobre de correo "
+            "(envelope sender) sin que el receptor tenga nada que comprobar.",
+            module="dns",
+        )
+    match = _SPF_ALL_RE.search(spf)
+    if match and match.group(1) in ("+", "?"):
+        matiz = "permite expresamente a cualquiera (+all)" if match.group(1) == "+" \
+            else "es neutral (?all), no rechaza nada"
+        return Finding(
+            f"SPF permisivo: {matiz}", Severity.MEDIUM, f"Registro: {spf}", module="dns",
+        )
+    return None
+
+
+def query_dmarc(domain: str, timeout: float = 5.0) -> str | None:
+    """DMARC vive en `_dmarc.<dominio>`, no en el TXT del propio dominio
+    — a diferencia de SPF, requiere una consulta DNS aparte."""
+    try:
+        answers = dns.resolver.resolve(f"_dmarc.{domain}", "TXT", lifetime=timeout)
+    except Exception:
+        return None
+    for rdata in answers:
+        value = b"".join(rdata.strings).decode("utf-8", "replace")
+        if value.lower().startswith("v=dmarc1"):
+            return value
+    return None
+
+
+_DMARC_POLICY_RE = re.compile(r"(?:^|;)\s*p=(\w+)", re.IGNORECASE)
+
+
+def check_dmarc(dmarc_record: str | None) -> Finding | None:
+    """Sin DMARC, SPF/DKIM no tienen política de aplicación: un correo
+    que falle ambos simplemente no se rechaza ni se reporta a nadie.
+    `p=none` (modo monitorización) tampoco aplica nada, solo observa."""
+    if dmarc_record is None:
+        return Finding(
+            "Sin registro DMARC", Severity.LOW,
+            "SPF/DKIM no tienen política de aplicación: un correo que falle ambos no "
+            "se rechaza ni se reporta.",
+            module="dns",
+        )
+    match = _DMARC_POLICY_RE.search(dmarc_record)
+    if match and match.group(1).lower() == "none":
+        return Finding(
+            "DMARC en modo monitorización (p=none)", Severity.LOW,
+            f"Registro: {dmarc_record}. No rechaza ni pone en cuarentena el correo que "
+            "falla SPF/DKIM, solo reporta.",
+            module="dns",
+        )
+    return None
 
 
 def resolves(hostname: str, timeout: float = 5.0) -> bool:

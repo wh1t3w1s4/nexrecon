@@ -92,6 +92,9 @@ class IpIntel:
     shodan_hostnames: list[str] = field(default_factory=list)
     shodan_cves: list[str] = field(default_factory=list)
     shodan_tags: list[str] = field(default_factory=list)
+    ptr: str | None = None       # reverse DNS (PTR) — puede revelar el hosting real detrás de un CDN
+    asn: str | None = None       # p.ej. "AS15169", vía DNS de Team Cymru (sin API key)
+    asn_org: str | None = None   # organización del ASN, p.ej. "GOOGLE"
 
 
 @dataclass
@@ -105,6 +108,21 @@ class VulnMatch:
     source: str = "vuln_db"  # "vuln_db" (estático) u "osv" (OSV.dev)
     confidence: Confidence = Confidence.FIRM
     cvss: str = ""  # vector/score si la fuente lo da (p. ej. OSV); "" si no aplica
+
+
+@dataclass
+class CveIntel:
+    """Capa de PRIORIZACIÓN sobre un CVE, independiente de su severidad ya
+    asignada (VULN_DB/OSV/searchsploit) — responde a "¿cuál arreglo
+    primero?", no a "¿cuán grave es?". EPSS = probabilidad de explotación
+    en los próximos 30 días (FIRST.org); KEV = ya consta explotación activa
+    conocida (catálogo CISA)."""
+    cve: str
+    epss: float | None = None          # 0..1 probabilidad de explotación en 30 días
+    percentile: float | None = None    # 0..1 percentil frente al resto de CVEs
+    kev: bool = False                  # en el catálogo CISA KEV (explotado activamente)
+    kev_date_added: str = ""
+    kev_ransomware: bool = False       # KEV marca uso conocido en campañas de ransomware
 
 
 @dataclass
@@ -158,6 +176,7 @@ class HostResult:
     forbidden_bypassed: list[dict] = field(default_factory=list)
     wordpress: dict | None = None
     endpoints: list[Endpoint] = field(default_factory=list)
+    tls: dict | None = None  # certificado leído en vivo: subject/issuer/sans/días restantes
     score: int = 60
 
     def add_finding(self, title: str, severity: Severity, detail: str = "",
@@ -194,6 +213,8 @@ class ScanResult:
     authenticated: bool = False
     cookie_names: list[str] = field(default_factory=list)
     active_probes_used: bool = False
+    # Priorización EPSS/KEV (cve_intel.enrich) — cve (mayúsculas) -> CveIntel.
+    cve_intel: dict[str, CveIntel] = field(default_factory=dict)
 
     def get_or_create_host(self, hostname: str) -> HostResult:
         if hostname not in self.hosts:
