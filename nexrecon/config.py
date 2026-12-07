@@ -7,7 +7,6 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass
 
-
 # ---------------------------------------------------------------------------
 # Rutas y binarios externos (se siguen usando herramientas especializadas
 # vía subprocess: no tiene sentido reimplementar ffuf, subfinder, whatweb,

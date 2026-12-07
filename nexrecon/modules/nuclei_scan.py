@@ -51,8 +51,8 @@ def run_nuclei(url: str, timeout: int = config.NUCLEI_MAX_SECONDS,
         return []
 
     raw_results: list[dict] = []
-    for line in proc.stdout.splitlines():
-        line = line.strip()
+    for raw_line in proc.stdout.splitlines():
+        line = raw_line.strip()
         if not line:
             continue
         try:

@@ -32,7 +32,7 @@ def run_subfinder(domain: str, timeout: int = 120) -> list[str]:
 
 def query_crtsh(client: HttpClient, domain: str, max_retries: int = 4) -> list[str]:
     wait = 3
-    for attempt in range(max_retries):
+    for _attempt in range(max_retries):
         result = client.get(
             f"https://crt.sh/?q=%25.{domain}&output=json", timeout=30
         )
@@ -41,8 +41,8 @@ def query_crtsh(client: HttpClient, domain: str, max_retries: int = 4) -> list[s
                 data = json.loads(result.text)
                 names = set()
                 for entry in data:
-                    for line in entry.get("name_value", "").split("\n"):
-                        line = line.strip().lstrip("*.")
+                    for raw_line in entry.get("name_value", "").split("\n"):
+                        line = raw_line.strip().lstrip("*.")
                         if line:
                             names.add(line)
                 return sorted(names)
@@ -58,8 +58,8 @@ def query_crtsh(client: HttpClient, domain: str, max_retries: int = 4) -> list[s
     names = set()
     reader = csv.DictReader(io.StringIO(result.text))
     for row in reader:
-        for line in (row.get("name_value") or "").split("\n"):
-            line = line.strip().lstrip("*.")
+        for raw_line in (row.get("name_value") or "").split("\n"):
+            line = raw_line.strip().lstrip("*.")
             if line:
                 names.add(line)
     return sorted(names)
@@ -92,8 +92,8 @@ def merge_sources(domain: str, *sources: list[str]) -> list[str]:
     suffix = "." + domain.lower()
     merged: set[str] = set()
     for source in sources:
-        for name in source:
-            name = name.strip().lower()
+        for raw_name in source:
+            name = raw_name.strip().lower()
             if name == domain.lower() or name.endswith(suffix):
                 merged.add(name)
     return sorted(merged)

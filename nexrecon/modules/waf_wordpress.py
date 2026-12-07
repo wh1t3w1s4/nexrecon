@@ -125,8 +125,8 @@ def run_wpscan(url: str, timeout: int = config.WPSCAN_TIMEOUT_DEFAULT,
     timed_out = False
 
     try:
-        for line in proc.stdout:  # type: ignore[union-attr]
-            line = line.rstrip("\n")
+        for raw_line in proc.stdout:  # type: ignore[union-attr]
+            line = raw_line.rstrip("\n")
             lines.append(line)
             if on_line:
                 on_line(line)
@@ -144,7 +144,7 @@ def run_wpscan(url: str, timeout: int = config.WPSCAN_TIMEOUT_DEFAULT,
         "Requests Done", "Cached Requests", "Data Sent",
         "Data Received", "Memory used", "Elapsed time",
     )
-    filtered = [l for l in lines if not any(p in l for p in skip_patterns)]
+    filtered = [ln for ln in lines if not any(p in ln for p in skip_patterns)]
     raw = "\n".join(filtered).strip()
     db_outdated = "have not updated the database" in full_output.lower()
 

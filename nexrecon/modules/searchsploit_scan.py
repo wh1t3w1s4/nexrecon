@@ -204,8 +204,8 @@ def gather_exploits_for_host(host: HostResult) -> list[Finding]:
     # Nivel 1 — confirmado: un CVE por el que VULN_DB ya marcó la
     # versión detectada como vulnerable.
     for vuln in host.vulns:
-        for cve in vuln.cve.split(","):
-            cve = cve.strip()
+        for raw_cve in vuln.cve.split(","):
+            cve = raw_cve.strip()
             if not cve.upper().startswith("CVE-"):
                 continue
             for result in search_by_cve(cve):
