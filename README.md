@@ -2,7 +2,7 @@
 
 # Nexrecon
 
-Reescritura y mejora en Python de [Web-Recon](https://github.com/wh1t3w1s4/Web-Recon).
+Herramienta de reconocimiento web en Python para pentesting y bug bounty. Cubre desde el reconocimiento pasivo (DNS, WHOIS, ASN/PTR, certificados TLS) hasta el activo (fingerprinting, fuzzing, endpoints y secretos filtrados, subdominios, sondas de detección de SQLi/XSS/SSTI/IDOR/SSRF), cruzando los hallazgos contra bases de vulnerabilidades y priorizándolos por explotabilidad real (EPSS/CISA KEV).
 
 ## Instalación
 
