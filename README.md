@@ -1,3 +1,5 @@
+<img src="assets/banner.svg" alt="Nexrecon" width="100%">
+
 # Nexrecon
 
 Reescritura y mejora en Python de [Web-Recon](https://github.com/wh1t3w1s4/Web-Recon).
@@ -28,6 +30,7 @@ python3 -m nexrecon.cli ejemplo.com
 | `-o, --output <ruta>` | Carpeta base de resultados (por defecto `resultados/`) |
 | `-n, --no-export` | No exportar a disco |
 | `-s, --subdomain` | Modo subdominio: omite WHOIS/DNS extra/descubrimiento |
+| `-d, --deep` | Modo intensivo: wordlist grande, wpscan en modo mixed y nuclei automático |
 | `--nuclei` | Ejecuta nuclei sobre el dominio raíz (ruidoso). Implícito con `-d/--deep` |
 | `--cookie "A=1; B=2"` | Recon autenticado: envía esas cookies solo al dominio objetivo y sus subdominios (también a ffuf, whatweb, nuclei y wpscan). Los valores nunca se guardan en los reportes, solo los nombres |
 | `--active-probes` | Sondas de DETECCIÓN activa (SQLi/XSS/SSTI/IDOR/SSRF/open redirect/LFI) sobre los endpoints descubiertos. Nunca por defecto; eje independiente de `-d/--deep`. Solo sobre el dominio raíz, nunca por subdominio. Ningún hallazgo se marca como explotado, solo como señal a verificar manualmente |

@@ -1,0 +1,42 @@
+<svg width="1200" height="480" viewBox="0 0 1200 480" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <linearGradient id="bg3" x1="0" y1="0" x2="1200" y2="480" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#0d1117"/>
+      <stop offset="1" stop-color="#161b22"/>
+    </linearGradient>
+  </defs>
+
+  <rect width="1200" height="480" fill="url(#bg3)"/>
+
+  <!-- terminal window -->
+  <g>
+    <rect x="60" y="40" width="1080" height="400" rx="12" fill="#0a0e14" stroke="#2a3344" stroke-width="1.5"/>
+    <rect x="60" y="40" width="1080" height="34" rx="12" fill="#161d2b"/>
+    <rect x="60" y="62" width="1080" height="12" fill="#161d2b"/>
+    <circle cx="86" cy="57" r="6" fill="#f85149"/>
+    <circle cx="106" cy="57" r="6" fill="#e3b341"/>
+    <circle cx="126" cy="57" r="6" fill="#3fb950"/>
+    <text x="600" y="62" text-anchor="middle" font-family="Consolas, 'SFMono-Regular', Menlo, monospace" font-size="13" fill="#5b6780">nexrecon — target.com</text>
+
+    <g font-family="Consolas, 'SFMono-Regular', Menlo, monospace">
+      <!-- título, arriba del todo -->
+      <text x="92" y="150" font-size="48" font-weight="700" fill="#e6edf3" letter-spacing="1">NEX<tspan fill="#22d3ee">RECON</tspan></text>
+      <text x="96" y="178" font-size="16" fill="#8b949e">v0.4.0 — by w1s4</text>
+
+      <!-- comando -->
+      <text x="92" y="228" font-size="19">
+        <tspan fill="#58a6ff">$ </tspan><tspan fill="#e6edf3">nexrecon target.com --active-probes</tspan>
+      </text>
+
+      <!-- output, con espacio real respecto al comando -->
+      <g font-size="17">
+        <text x="92" y="272" fill="#8b949e">[+] Fase 1 — Reconocimiento pasivo</text>
+        <text x="92" y="299" fill="#8b949e">[+] Fase 2 — fingerprint, cabeceras, WAF, fuzzing, endpoints...</text>
+        <text x="92" y="326" fill="#3fb950">[+] 7 subdominios vivos</text>
+        <text x="92" y="353" fill="#f85149">[!] 2 hallazgos HIGH/CRITICAL · Priorización EPSS/KEV activa</text>
+        <text x="92" y="380" fill="#f85149">[!] active-probes: 1 señal a revisar manualmente (XSS reflejado)</text>
+        <text x="92" y="407" fill="#8b949e">[+] Reporte: reporte_final.md / .json / .html</text>
+      </g>
+    </g>
+  </g>
+</svg>
