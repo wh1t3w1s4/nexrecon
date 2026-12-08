@@ -99,10 +99,11 @@ def query_osv(client: HttpClient, ecosystem: str, package: str, version: str,
     es un enriquecimiento opcional, nunca debe tumbar el escaneo.
     """
     try:
+        # bypass_proxy: OSV.dev es un tercero, no el objetivo.
         res = client.request(
             "POST", config.OSV_API_URL,
             json_body={"version": version, "package": {"name": package, "ecosystem": ecosystem}},
-            timeout=timeout,
+            timeout=timeout, bypass_proxy=True,
         )
         if not res.ok or res.status_code != 200:
             return []

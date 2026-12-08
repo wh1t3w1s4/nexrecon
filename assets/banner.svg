@@ -21,7 +21,7 @@
     <g font-family="Consolas, 'SFMono-Regular', Menlo, monospace">
       <!-- título, arriba del todo -->
       <text x="92" y="150" font-size="48" font-weight="700" fill="#e6edf3" letter-spacing="1">NEX<tspan fill="#22d3ee">RECON</tspan></text>
-      <text x="96" y="178" font-size="16" fill="#8b949e">v0.4.0 — by w1s4</text>
+      <text x="96" y="178" font-size="16" fill="#8b949e">v0.5.0 — by w1s4</text>
 
       <!-- comando -->
       <text x="92" y="228" font-size="19">

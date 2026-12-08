@@ -70,6 +70,20 @@ def _kev_badge(intel) -> str:
 
 # --------------------------------------------------------------- hallazgos
 
+def _evidence_block(evidence) -> str:
+    if not evidence:
+        return ""
+    snippet = (
+        f'<p class="muted">Respuesta ({evidence.response_status}): '
+        f'<code>{_e(evidence.response_snippet)}</code></p>'
+        if evidence.response_snippet else ""
+    )
+    return (
+        '<details class="nested"><summary>PoC (curl)</summary>'
+        f'<pre class="mono-block">{_e(evidence.as_curl())}</pre>{snippet}</details>'
+    )
+
+
 def _finding_item(hostname: str, finding: Finding) -> str:
     module_tag = f'<span class="tag">{_e(finding.module)}</span>' if finding.module else ""
     detail = f'<div class="detail">{_e(finding.detail)}</div>' if finding.detail else ""
@@ -78,12 +92,13 @@ def _finding_item(hostname: str, finding: Finding) -> str:
         f'{_e(finding.reference)}</a></div>'
         if finding.reference else ""
     )
+    evidence = _evidence_block(finding.evidence)
     return (
         f'<li class="finding" data-sev="{finding.severity.value}" '
         f'data-text="{_e((finding.title + " " + finding.detail).lower())}">'
         f'{_severity_badge(finding.severity)}{_confidence_badge(finding.confidence)} '
         f'<strong>{_e(finding.title)}</strong>{module_tag}'
-        f'{detail}{ref}'
+        f'{detail}{ref}{evidence}'
         f'<span class="finding-host">{_e(hostname)}</span>'
         f"</li>"
     )

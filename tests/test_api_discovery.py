@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from nexrecon.http_client import FetchResult
 from nexrecon.models import HostResult
 from nexrecon.modules import api_discovery
 
@@ -7,6 +8,11 @@ BASE = "https://t.example"
 
 
 class FakeClient:
+    """`get()`/`request()` devuelven 404 por defecto: así `discover_openapi`/
+    `discover_graphql` (que corren siempre, antes del gate de ffuf) no
+    encuentran nada y los tests existentes del fuzz siguen midiendo solo
+    eso — exactamente igual que antes de añadir esas dos fuentes.
+    """
     def __init__(self, statuses: dict[str, int]):
         self._statuses = statuses
         self.status_calls: list[str] = []
@@ -14,6 +20,13 @@ class FakeClient:
     def status_only(self, url, **_):
         self.status_calls.append(url)
         return self._statuses.get(url, 404)
+
+    def get(self, url, **_):
+        status = self._statuses.get(url, 404)
+        return FetchResult(ok=True, status_code=status, text="")
+
+    def request(self, method, url, **_):
+        return FetchResult(ok=True, status_code=self._statuses.get(url, 404), text="")
 
 
 def test_api_root_exists_returns_first_hit():
@@ -53,7 +66,7 @@ def test_discover_merges_clean_hits_and_creates_api_endpoints(monkeypatch):
     ]
     captured = {}
 
-    def fake_run_ffuf(base_url, wordlist=None, max_seconds=None, cookie_header=None, threads=None):
+    def fake_run_ffuf(base_url, wordlist=None, max_seconds=None, cookie_header=None, threads=None, proxy=None, rate_limit=None):
         captured["base_url"] = base_url
         captured["wordlist"] = wordlist
         return _fake_ffuf_result(results)
@@ -132,3 +145,207 @@ def test_discover_ffuf_missing_returns_info_finding(monkeypatch):
     host = HostResult(hostname="t.example")
     findings = api_discovery.discover(client, host, BASE)
     assert len(findings) == 1 and findings[0].severity.value == "info"
+
+
+# ------------------------------------------------------- OpenAPI/Swagger
+
+import json as _json
+
+from nexrecon.models import Endpoint
+
+_OPENAPI_SPEC = _json.dumps({
+    "openapi": "3.0.0",
+    "paths": {
+        "/users": {
+            "get": {"parameters": [{"name": "page", "in": "query"}]},
+            "post": {"requestBody": {"content": {"application/json": {}}}},
+        },
+        "/users/{id}": {
+            "delete": {},
+        },
+    },
+})
+
+
+class _SpecClient(FakeClient):
+    def __init__(self, spec_path, spec_text):
+        super().__init__({})
+        self._spec_path = spec_path
+        self._spec_text = spec_text
+
+    def get(self, url, **_):
+        if url == self._spec_path:
+            return FetchResult(ok=True, status_code=200, text=self._spec_text)
+        return FetchResult(ok=True, status_code=404, text="")
+
+    def request(self, method, url, **_):
+        return FetchResult(ok=True, status_code=404, text="")
+
+
+def test_discover_openapi_adds_endpoints_with_correct_body_type():
+    client = _SpecClient(f"{BASE}/openapi.json", _OPENAPI_SPEC)
+    host = HostResult(hostname="t.example")
+    findings = api_discovery.discover_openapi(client, host, BASE)
+
+    assert len(findings) == 1
+    assert "OpenAPI" in findings[0].title
+
+    by_method = {ep.method: ep for ep in host.endpoints}
+    assert by_method["GET"].params == {"page": ""}
+    assert by_method["GET"].body_type == "form"
+    assert by_method["POST"].body_type == "json"
+    assert by_method["DELETE"].url == f"{BASE}/users/{{id}}"
+    assert all(ep.source == "openapi" for ep in host.endpoints)
+
+
+def test_discover_openapi_ignores_json_without_openapi_or_swagger_keys():
+    client = _SpecClient(f"{BASE}/openapi.json", _json.dumps({"paths": {"/x": {"get": {}}}}))
+    host = HostResult(hostname="t.example")
+    findings = api_discovery.discover_openapi(client, host, BASE)
+    assert findings == []
+    assert host.endpoints == []
+
+
+def test_discover_openapi_dedups_against_existing_endpoints():
+    client = _SpecClient(f"{BASE}/openapi.json", _OPENAPI_SPEC)
+    host = HostResult(hostname="t.example")
+    host.endpoints.append(Endpoint(url=f"{BASE}/users", method="GET", params={"page": ""}, source="link"))
+    api_discovery.discover_openapi(client, host, BASE)
+    get_endpoints = [ep for ep in host.endpoints if ep.method == "GET" and ep.url == f"{BASE}/users"]
+    assert len(get_endpoints) == 1  # no se duplicó
+
+
+# --------------------------------------------------------------- GraphQL
+
+class _GraphQLClient(FakeClient):
+    def __init__(self, graphql_path, introspection_enabled, accepts_get=False):
+        super().__init__({})
+        self._path = graphql_path
+        self._introspection_enabled = introspection_enabled
+        self._accepts_get = accepts_get
+
+    def request(self, method, url, json_body=None, **_):
+        if url != self._path:
+            return FetchResult(ok=True, status_code=404, text="")
+        if self._introspection_enabled:
+            return FetchResult(ok=True, status_code=200,
+                               text=_json.dumps({"data": {"__schema": {"queryType": {"name": "Query"}}}}))
+        return FetchResult(ok=True, status_code=200, text=_json.dumps({"errors": ["bad query"]}))
+
+    def get(self, url, **_):
+        if self._accepts_get and url.startswith(self._path):
+            return FetchResult(ok=True, status_code=200,
+                               text=_json.dumps({"data": {"__schema": {"queryType": {"name": "Query"}}}}))
+        return FetchResult(ok=True, status_code=404, text="")
+
+
+def test_discover_graphql_introspection_enabled():
+    client = _GraphQLClient(f"{BASE}/graphql", introspection_enabled=True)
+    host = HostResult(hostname="t.example")
+    findings = api_discovery.discover_graphql(client, host, BASE)
+    assert any("introspección HABILITADA" in f.title for f in findings)
+    assert any(ep.url == f"{BASE}/graphql" and ep.method == "POST" and ep.body_type == "json"
+              for ep in host.endpoints)
+
+
+def test_discover_graphql_introspection_disabled_still_registers_endpoint():
+    client = _GraphQLClient(f"{BASE}/graphql", introspection_enabled=False)
+    host = HostResult(hostname="t.example")
+    findings = api_discovery.discover_graphql(client, host, BASE)
+    assert any("introspección deshabilitada" in f.title for f in findings)
+    assert len(host.endpoints) == 1
+
+
+def test_discover_graphql_flags_get_accepted_as_csrf_risk():
+    client = _GraphQLClient(f"{BASE}/graphql", introspection_enabled=True, accepts_get=True)
+    host = HostResult(hostname="t.example")
+    findings = api_discovery.discover_graphql(client, host, BASE)
+    assert any("vía GET" in f.title for f in findings)
+
+
+def test_discover_graphql_no_endpoint_found_returns_empty():
+    client = _GraphQLClient("https://nowhere.example/graphql", introspection_enabled=True)
+    host = HostResult(hostname="t.example")
+    findings = api_discovery.discover_graphql(client, host, BASE)
+    assert findings == []
+    assert host.endpoints == []
+
+
+# ------------------------------------------------------ OAuth/OIDC metadata
+
+_OIDC_METADATA = _json.dumps({
+    "issuer": "https://t.example",
+    "authorization_endpoint": "https://t.example/oauth/authorize",
+    "token_endpoint": "https://t.example/oauth/token",
+    "jwks_uri": "https://t.example/oauth/jwks",
+    "registration_endpoint": "https://t.example/oauth/register",
+})
+
+
+class _OAuthMetadataClient(FakeClient):
+    def __init__(self, metadata_path, metadata_text):
+        super().__init__({})
+        self._path = metadata_path
+        self._text = metadata_text
+
+    def get(self, url, **_):
+        if url == self._path:
+            return FetchResult(ok=True, status_code=200, text=self._text)
+        return FetchResult(ok=True, status_code=404, text="")
+
+
+def test_discover_oauth_metadata_adds_endpoints_and_flags_registration():
+    client = _OAuthMetadataClient(f"{BASE}/.well-known/openid-configuration", _OIDC_METADATA)
+    host = HostResult(hostname="t.example")
+    findings = api_discovery.discover_oauth_metadata(client, host, BASE)
+
+    assert any("Metadatos OAuth/OIDC" in f.title for f in findings)
+    assert any("registro dinámico" in f.title.lower() for f in findings)
+    urls = {ep.url for ep in host.endpoints}
+    assert urls == {
+        "https://t.example/oauth/authorize", "https://t.example/oauth/token",
+        "https://t.example/oauth/jwks", "https://t.example/oauth/register",
+    }
+    assert all(ep.source == "oauth_metadata" for ep in host.endpoints)
+
+
+def test_discover_oauth_metadata_tries_rfc8414_path_too():
+    client = _OAuthMetadataClient(f"{BASE}/.well-known/oauth-authorization-server", _OIDC_METADATA)
+    host = HostResult(hostname="t.example")
+    findings = api_discovery.discover_oauth_metadata(client, host, BASE)
+    assert findings
+    assert host.endpoints
+
+
+def test_discover_oauth_metadata_ignores_json_without_issuer():
+    client = _OAuthMetadataClient(f"{BASE}/.well-known/openid-configuration",
+                                  _json.dumps({"token_endpoint": "https://t.example/oauth/token"}))
+    host = HostResult(hostname="t.example")
+    findings = api_discovery.discover_oauth_metadata(client, host, BASE)
+    assert findings == []
+    assert host.endpoints == []
+
+
+def test_discover_oauth_metadata_no_registration_finding_when_absent():
+    metadata = _json.dumps({"issuer": "https://t.example",
+                            "token_endpoint": "https://t.example/oauth/token"})
+    client = _OAuthMetadataClient(f"{BASE}/.well-known/openid-configuration", metadata)
+    host = HostResult(hostname="t.example")
+    findings = api_discovery.discover_oauth_metadata(client, host, BASE)
+    assert not any("registro dinámico" in f.title.lower() for f in findings)
+
+
+def test_no_api_fuzz_still_runs_openapi_and_graphql(monkeypatch):
+    """--no-api-fuzz (fuzz_enabled=False) desactiva SOLO el fuzz caro de
+    api-endpoints.txt — OpenAPI/GraphQL son unas pocas peticiones fijas
+    y deben seguir corriendo.
+    """
+    client = _SpecClient(f"{BASE}/openapi.json", _OPENAPI_SPEC)
+
+    def boom(*a, **k):
+        raise AssertionError("no debería llamar a ffuf con fuzz_enabled=False")
+    monkeypatch.setattr(api_discovery.fuzzing, "run_ffuf", boom)
+
+    host = HostResult(hostname="t.example")
+    findings = api_discovery.discover(client, host, BASE, fuzz_enabled=False)
+    assert any("OpenAPI" in f.title for f in findings)

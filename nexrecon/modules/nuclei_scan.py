@@ -32,7 +32,8 @@ def nuclei_available() -> bool:
 
 
 def run_nuclei(url: str, timeout: int = config.NUCLEI_MAX_SECONDS,
-               cookie_header: str | None = None) -> list[dict]:
+               cookie_header: str | None = None, proxy: str | None = None,
+               rate_limit: float | None = None) -> list[dict]:
     """Lanza nuclei con su set de templates por defecto (CVEs,
     misconfiguraciones, exposiciones conocidas...) contra `url`.
     Si no está instalado o se agota el tiempo, devuelve lista vacía
@@ -42,6 +43,10 @@ def run_nuclei(url: str, timeout: int = config.NUCLEI_MAX_SECONDS,
     cmd = ["nuclei", "-u", url, "-jsonl", "-silent", "-no-color"]
     if cookie_header:
         cmd += ["-H", f"Cookie: {cookie_header}"]
+    if proxy:
+        cmd += ["-proxy", proxy]
+    if rate_limit:
+        cmd += ["-rate-limit", str(int(rate_limit))]
     try:
         proc = subprocess.run(
             cmd,

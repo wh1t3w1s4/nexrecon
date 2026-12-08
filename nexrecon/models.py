@@ -8,9 +8,12 @@ al hacer IFS='|' read".
 """
 from __future__ import annotations
 
+import json
+import shlex
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import Enum
+from urllib.parse import urlencode
 
 
 class Severity(str, Enum):
@@ -44,6 +47,45 @@ CONFIDENCE_RANK = {Confidence.CERTAIN: 0, Confidence.FIRM: 1, Confidence.TENTATI
 
 
 @dataclass
+class Evidence:
+    """PoC reproducible de un hallazgo de `active_probes`: la petición
+    exacta que disparó la señal y un fragmento de la respuesta, listos
+    para pegarse como `curl` en un ticket/informe. Nunca lleva valores de
+    cookie (igual que el resto del reporte): si el escaneo era
+    autenticado, `as_curl()` solo deja un comentario con los NOMBRES.
+    """
+    method: str
+    url: str
+    params: dict[str, str] = field(default_factory=dict)
+    body_type: str = "query"  # "query" (va en la URL, método GET) | "form" | "json"
+    response_status: int = 0
+    response_snippet: str = ""
+    cookie_names: list[str] = field(default_factory=list)
+
+    def as_curl(self) -> str:
+        parts = ["curl", "-sk"]
+        if self.method != "GET":
+            parts += ["-X", self.method]
+
+        if self.body_type == "query":
+            qs = urlencode(self.params)
+            url = f"{self.url}?{qs}" if qs else self.url
+            parts.append(shlex.quote(url))
+        else:
+            parts.append(shlex.quote(self.url))
+            if self.body_type == "json":
+                parts += ["-H", shlex.quote("Content-Type: application/json"),
+                          "--data-raw", shlex.quote(json.dumps(self.params))]
+            else:
+                parts += ["--data-raw", shlex.quote(urlencode(self.params))]
+
+        if self.cookie_names:
+            names = ", ".join(self.cookie_names)
+            parts.append(f"# sesión autenticada: añade tu cookie ({names}) para reproducirlo igual")
+        return " ".join(parts)
+
+
+@dataclass
 class Finding:
     """Un hallazgo individual: una vulnerabilidad, una mala configuración,
     un dato interesante. Todo lo que antes era un `echo "[!] ..."` suelto
@@ -56,6 +98,7 @@ class Finding:
     reference: str = ""
     module: str = ""  # qué módulo lo generó (whatweb, cookies, waf...)
     confidence: Confidence = Confidence.FIRM  # FIRM = no cambia hallazgos existentes
+    evidence: Evidence | None = None  # PoC reproducible (de momento, solo active_probes)
 
 
 @dataclass
@@ -85,8 +128,8 @@ class DnsRecordSet:
 @dataclass
 class IpIntel:
     ip: str
-    ipinfo_summary: str = ""
-    is_hosting: bool | None = None  # True/False si ipinfo lo determina, None si no se pudo parsear
+    ipsort_summary: str = ""
+    is_hosting: bool | None = None  # True/False si ipsort lo determina, None si no se pudo parsear
     cdn_provider: str | None = None  # p.ej. "Cloudflare" — la IP real del origen puede diferir
     shodan_ports: list[int] = field(default_factory=list)
     shodan_hostnames: list[str] = field(default_factory=list)
@@ -147,9 +190,13 @@ class Endpoint:
     url: str  # sin query ni fragmento
     method: str = "GET"
     params: dict[str, str] = field(default_factory=dict)
-    source: str = ""  # form | link | fuzz | js | manual
+    source: str = ""  # form | link | fuzz | js | manual | api | openapi
     found_in: str = ""  # página o bundle donde apareció
     hidden: list[str] = field(default_factory=list)
+    # "form" (x-www-form-urlencoded, por defecto) | "json" (APIs que esperan
+    # un body JSON de verdad, p. ej. detectado vía OpenAPI/Swagger) — solo
+    # importa para métodos con body (POST/PUT/PATCH); GET siempre va en la URL.
+    body_type: str = "form"
 
     @property
     def key(self) -> tuple:

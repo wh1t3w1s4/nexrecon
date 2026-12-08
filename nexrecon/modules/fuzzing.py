@@ -25,7 +25,8 @@ class FuzzRun:
 def run_ffuf(base_url: str, threads: int = config.FFUF_THREADS_DEFAULT,
              wordlist: str = config.WORDLIST_DEFAULT,
              max_seconds: int = config.FFUF_MAX_SECONDS,
-             cookie_header: str | None = None) -> FuzzRun:
+             cookie_header: str | None = None, proxy: str | None = None,
+             rate_limit: float | None = None) -> FuzzRun:
     if not Path(wordlist).is_file():
         raise FileNotFoundError(f"Wordlist no encontrada: {wordlist}")
 
@@ -35,6 +36,8 @@ def run_ffuf(base_url: str, threads: int = config.FFUF_THREADS_DEFAULT,
     # ffuf es un binario externo: no comparte la sesión de Python, la cookie
     # hay que pasársela como cabecera.
     extra_headers = ["-H", f"Cookie: {cookie_header}"] if cookie_header else []
+    extra_proxy = ["-x", proxy] if proxy else []
+    extra_rate = ["-rate", str(int(rate_limit))] if rate_limit else []
 
     truncated = False
     data: dict = {}
@@ -47,7 +50,7 @@ def run_ffuf(base_url: str, threads: int = config.FFUF_THREADS_DEFAULT,
                     "-maxtime", str(max_seconds),
                     "-u", f"{base_url}/FUZZ",
                     "-H", f"User-Agent: {HttpClient.random_ua()}",
-                    *extra_headers,
+                    *extra_headers, *extra_proxy, *extra_rate,
                     "-o", str(tmp_path), "-of", "json",
                 ],
                 capture_output=True, timeout=max_seconds + 30, check=False,
@@ -76,7 +79,8 @@ def count_rate_limit_hits(results: list[dict]) -> int:
 
 def fuzz(base_url: str, wordlist: str = config.WORDLIST_DEFAULT,
          max_seconds: int = config.FFUF_MAX_SECONDS,
-         cookie_header: str | None = None) -> FuzzRun:
+         cookie_header: str | None = None, proxy: str | None = None,
+         rate_limit: float | None = None) -> FuzzRun:
     """Punto de entrada: un barrido y, si el servidor limita, uno más
     con menos hilos. No reintenta si ya se agotó el tiempo ni si no
     hubo ninguna señal de rate-limit.
@@ -94,7 +98,7 @@ def fuzz(base_url: str, wordlist: str = config.WORDLIST_DEFAULT,
     """
     run = run_ffuf(base_url, threads=config.FFUF_THREADS_DEFAULT,
                     wordlist=wordlist, max_seconds=max_seconds,
-                    cookie_header=cookie_header)
+                    cookie_header=cookie_header, proxy=proxy, rate_limit=rate_limit)
     rate_limit_hits = count_rate_limit_hits(run.results)
     run.rate_limit_hits_first_pass = rate_limit_hits
 
@@ -105,7 +109,7 @@ def fuzz(base_url: str, wordlist: str = config.WORDLIST_DEFAULT,
 
     throttled = run_ffuf(base_url, threads=config.FFUF_THREADS_THROTTLED,
                           wordlist=wordlist, max_seconds=max_seconds,
-                          cookie_header=cookie_header)
+                          cookie_header=cookie_header, proxy=proxy, rate_limit=rate_limit)
     return FuzzRun(
         results=throttled.results, truncated=throttled.truncated,
         retried_with_fewer_threads=True, rate_limit_hits_first_pass=rate_limit_hits,

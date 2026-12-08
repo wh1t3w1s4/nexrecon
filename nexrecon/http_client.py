@@ -13,6 +13,7 @@ from __future__ import annotations
 import ipaddress
 import random
 import threading
+import time
 from dataclasses import dataclass
 
 import requests
@@ -22,6 +23,7 @@ from urllib3.util.retry import Retry
 
 from . import config
 from .auth import AuthContext
+from .scope import EMPTY_SCOPE, ScopeRules
 
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
@@ -57,23 +59,58 @@ class FetchResult:
     text: str = ""
     final_url: str = ""
     error: str = ""
+    content: bytes = b""   # crudo, sin decodificar — firmas binarias (.DS_Store, ZIP...)
+    elapsed: float = 0.0   # segundos de ida y vuelta — SQLi ciego basado en tiempo
 
 
 class HttpClient:
     def __init__(self, timeout: int = config.HTTP_TIMEOUT,
-                 auth: AuthContext | None = None, scope_domain: str | None = None):
+                 auth: AuthContext | None = None, scope_domain: str | None = None,
+                 proxy: str | None = None, rate_limit: float | None = None,
+                 scope_rules: ScopeRules | None = None):
         """`auth` + `scope_domain`: cookies de sesión (--cookie). Se acotan
         a `scope_domain` y sus subdominios; este mismo cliente consulta
-        servicios de terceros (crt.sh, Shodan, ipinfo) y no deben recibirlas.
+        servicios de terceros (crt.sh, Shodan, ipsort) y no deben recibirlas.
+
+        `proxy` (--proxy, p. ej. "http://127.0.0.1:8080"): para inspeccionar
+        con Burp/ZAP el tráfico que esta herramienta manda AL OBJETIVO. Las
+        llamadas a APIs de terceros (crt.sh, Shodan, OSV.dev, EPSS/KEV...)
+        pasan `bypass_proxy=True` en cada sitio de llamada para no
+        enrutarlas también — ese tráfico no es parte de lo que se quiere
+        inspeccionar y, en entornos air-gapped, el proxy ni siquiera tendría
+        salida hacia esos hosts.
+
+        `rate_limit` (--rate-limit, peticiones/segundo) y `scope_rules`
+        (--scope, ver `nexrecon.scope`): igual que `proxy`, solo aplican al
+        tráfico hacia el objetivo (`bypass_proxy=False`) — ni terceros se
+        limitan de ritmo por una regla pensada para EL objetivo, ni el
+        alcance del objetivo tiene sentido aplicado a crt.sh/Shodan/OSV.dev.
         """
         if auth and not scope_domain:
             raise ValueError("auth requiere scope_domain para no enviar la cookie a terceros")
         self.timeout = timeout
         self.auth = auth
         self._scope_domain = scope_domain
+        self.proxies = {"http": proxy, "https": proxy} if proxy else None
+        self.rate_limit = rate_limit
+        self.scope_rules = scope_rules or EMPTY_SCOPE
         self._local = threading.local()
         self._sessions: list[requests.Session] = []
         self._lock = threading.Lock()
+        self._rate_lock = threading.Lock()
+        self._next_allowed = 0.0
+
+    def _throttle(self) -> None:
+        if not self.rate_limit:
+            return
+        min_interval = 1.0 / self.rate_limit
+        with self._rate_lock:
+            now = time.monotonic()
+            wait = self._next_allowed - now
+            if wait > 0:
+                time.sleep(wait)
+                now = time.monotonic()
+            self._next_allowed = max(now, self._next_allowed) + min_interval
 
     def _session(self) -> requests.Session:
         session = getattr(self._local, "session", None)
@@ -100,12 +137,26 @@ class HttpClient:
     def request(self, method: str, url: str, params: dict[str, str] | None = None,
                 data: dict[str, str] | None = None, json_body: dict | list | None = None,
                 headers: dict[str, str] | None = None,
-                allow_redirects: bool = True, timeout: int | None = None) -> FetchResult:
+                allow_redirects: bool = True, timeout: int | None = None,
+                bypass_proxy: bool = False) -> FetchResult:
         """Punto de entrada genérico. `get()`/`post()` son atajos sobre este
         para no romper las llamadas existentes en el resto de módulos.
         `json_body` es para APIs que esperan JSON de verdad (p. ej. OSV.dev),
         no form-data — `.post()` solo cubre ese segundo caso.
+
+        `bypass_proxy=True`: ignora `self.proxies` (--proxy), `self.scope_rules`
+        (--scope) y `self.rate_limit` (--rate-limit) para ESTA petición. Lo
+        usan los módulos que consultan servicios de terceros (crt.sh, Shodan,
+        OSV.dev, EPSS, CISA KEV...) — ese tráfico nunca debe salir por el
+        proxy de inspección del objetivo, ni limitarse de ritmo por una regla
+        pensada para el objetivo, ni evaluarse contra un alcance que es sobre
+        el objetivo, no sobre crt.sh.
         """
+        if not bypass_proxy and not self.scope_rules.url_allowed(url):
+            return FetchResult(ok=False, error="fuera de alcance (--scope o protección de logout)")
+        if not bypass_proxy:
+            self._throttle()
+
         req_headers = {"User-Agent": self.random_ua()}
         if headers:
             req_headers.update(headers)
@@ -122,6 +173,7 @@ class HttpClient:
             resp = self._session().request(
                 method, url, params=params, data=data, json=json_body, headers=req_headers,
                 allow_redirects=allow_redirects, timeout=timeout or self.timeout, verify=False,
+                proxies=None if bypass_proxy else self.proxies,
             )
             try:
                 set_cookie = resp.raw.headers.getlist("Set-Cookie")
@@ -135,25 +187,32 @@ class HttpClient:
                 set_cookie_raw=set_cookie,
                 text=resp.text,
                 final_url=resp.url,
+                content=resp.content,
+                elapsed=resp.elapsed.total_seconds(),
             )
         except requests.RequestException as exc:
             return FetchResult(ok=False, error=str(exc))
 
     def get(self, url: str, headers: dict[str, str] | None = None,
-            allow_redirects: bool = True, timeout: int | None = None) -> FetchResult:
+            allow_redirects: bool = True, timeout: int | None = None,
+            bypass_proxy: bool = False) -> FetchResult:
         return self.request("GET", url, headers=headers,
-                             allow_redirects=allow_redirects, timeout=timeout)
+                             allow_redirects=allow_redirects, timeout=timeout,
+                             bypass_proxy=bypass_proxy)
 
     def post(self, url: str, data: dict[str, str] | None = None,
              headers: dict[str, str] | None = None,
-             allow_redirects: bool = True, timeout: int | None = None) -> FetchResult:
+             allow_redirects: bool = True, timeout: int | None = None,
+             bypass_proxy: bool = False) -> FetchResult:
         return self.request("POST", url, data=data, headers=headers,
-                             allow_redirects=allow_redirects, timeout=timeout)
+                             allow_redirects=allow_redirects, timeout=timeout,
+                             bypass_proxy=bypass_proxy)
 
     def status_only(self, url: str, headers: dict[str, str] | None = None,
-                     allow_redirects: bool = True, timeout: int | None = None) -> int:
+                     allow_redirects: bool = True, timeout: int | None = None,
+                     bypass_proxy: bool = False) -> int:
         result = self.get(url, headers=headers, allow_redirects=allow_redirects,
-                           timeout=timeout)
+                           timeout=timeout, bypass_proxy=bypass_proxy)
         return result.status_code if result.ok else 0
 
     def close(self) -> None:

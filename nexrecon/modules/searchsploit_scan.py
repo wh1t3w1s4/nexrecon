@@ -145,6 +145,24 @@ def search_by_cve(cve: str, timeout: int = 30) -> list[dict]:
     return _run_json(["--cve", number], timeout=timeout)
 
 
+def _matches_tech_and_version(title: str, tech: str, version: str) -> bool:
+    """Filtro de ruido del nivel 2 (sin confirmar): `search_by_term` manda
+    "Apache 2.4.25" a searchsploit y a veces vuelve con exploits de un
+    producto totalmente distinto que solo comparte la palabra (p. ej.
+    "Apache Tomcat ..." o "Apache mod_ssl ..." cuando lo detectado es
+    Apache HTTP Server 2.4.25) — confirmado contra targets reales. Exige
+    que el título tenga el nombre de la tecnología como palabra completa
+    Y la rama major.minor de la versión detectada (los títulos reales de
+    searchsploit casi siempre la incluyen, ej. "2.4.49", "< 2.4.51"); no
+    exige la versión completa porque muchos títulos listan un rango.
+    """
+    if not re.search(rf"\b{re.escape(tech)}\b", title, re.IGNORECASE):
+        return False
+    parts = version.split(".")
+    major_minor = ".".join(parts[:2]) if len(parts) >= 2 else version
+    return major_minor in title
+
+
 def is_rce_likely(title: str) -> bool:
     lower = title.lower()
     if _RCE_WORD_RE.search(lower):
@@ -222,6 +240,8 @@ def gather_exploits_for_host(host: HostResult) -> list[Finding]:
         for result in search_by_term(f"{tech} {version}"):
             edb_id = result.get("EDB-ID", "")
             if not edb_id or edb_id in seen_ids:
+                continue
+            if not _matches_tech_and_version(result.get("Title", ""), tech, version):
                 continue
             seen_ids.add(edb_id)
             findings.append(_build_finding(result, confirmed=False, source_cve=None))

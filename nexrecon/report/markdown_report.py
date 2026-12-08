@@ -89,6 +89,17 @@ def _host_section(host: HostResult, cve_intel: dict[str, CveIntel]) -> str:
                 lines.append(f"  {finding.detail}")
             if finding.reference:
                 lines.append(f"  Ref: {finding.reference}")
+            if finding.evidence:
+                lines.append("  <details><summary>PoC (curl)</summary>\n")
+                lines.append("  ```bash")
+                lines.append(f"  {finding.evidence.as_curl()}")
+                lines.append("  ```")
+                if finding.evidence.response_snippet:
+                    lines.append(
+                        f"  Respuesta ({finding.evidence.response_status}): "
+                        f"`{finding.evidence.response_snippet}`"
+                    )
+                lines.append("  </details>\n")
         lines.append("")
 
     if host.score_breakdown:
@@ -290,10 +301,10 @@ def to_markdown(result: ScanResult) -> str:
                 parts.append(f"- Puertos (Shodan): {', '.join(map(str, intel.shodan_ports))}")
             if intel.shodan_cves:
                 parts.append(f"- CVEs conocidas (Shodan): {', '.join(intel.shodan_cves)}")
-            if intel.ipinfo_summary:
+            if intel.ipsort_summary:
                 parts.append("")
                 parts.append("```")
-                parts.append(intel.ipinfo_summary)
+                parts.append(intel.ipsort_summary)
                 parts.append("```")
             parts.append("")
 

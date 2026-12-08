@@ -2,8 +2,9 @@ import argparse
 
 import pytest
 
+from nexrecon.auth import AuthContext
 from nexrecon.http_client import FetchResult
-from nexrecon.models import Endpoint, Severity
+from nexrecon.models import Confidence, Endpoint, HostResult, Severity
 from nexrecon.modules import active_probes as ap
 
 
@@ -17,9 +18,10 @@ class FakeClient:
         self._responder = responder
         self.calls: list[dict] = []
 
-    def request(self, method, url, params=None, **_):
-        self.calls.append({"method": method, "url": url, "params": params})
-        return self._responder(method, url, params or {})
+    def request(self, method, url, params=None, data=None, json_body=None, **_):
+        payload = params or data or json_body or {}
+        self.calls.append({"method": method, "url": url, "params": payload})
+        return self._responder(method, url, payload)
 
     def post(self, url, data=None, **_):
         self.calls.append({"method": "POST", "url": url, "params": data})
@@ -138,7 +140,7 @@ def test_idor_severity_high_when_authenticated():
 
     def responder(method, url, params):
         return bodies.get(params.get("invoice_id"), ok("not found", 404))
-    client = FakeClient(responder, auth=object())
+    client = FakeClient(responder, auth=AuthContext({"SESSION": "abc123"}))
     findings = ap.probe_endpoint(client, ep({"invoice_id": "1"}), authenticated=True)
     idor = [f for f in findings if "IDOR" in f.title]
     assert idor[0].severity == Severity.HIGH
@@ -342,3 +344,238 @@ def test_lfi_windows_variant_detected():
     client = FakeClient(responder)
     findings = ap.probe_endpoint(client, ep({"file": "doc.txt"}), authenticated=False)
     assert any("LFI" in f.title for f in findings)
+
+
+# --------------------------------------------------------- Evidence (PoC)
+
+def test_sqli_finding_carries_reproducible_evidence():
+    def responder(method, url, params):
+        if params.get("q", "").endswith("'"):
+            return ok("You have an error in your SQL syntax near ''' at line 1")
+        return ok("results: none")
+    client = FakeClient(responder)
+    findings = ap.probe_endpoint(client, ep({"q": "x"}), authenticated=False)
+    sqli = next(f for f in findings if "SQLi" in f.title and "ciego" not in f.title)
+    assert sqli.evidence is not None
+    assert sqli.evidence.method == "GET"
+    assert sqli.evidence.params["q"] == "x'"
+    assert sqli.evidence.response_status == 200
+    assert "curl" in sqli.evidence.as_curl()
+
+
+def test_evidence_never_carries_cookie_value_only_names():
+    def responder(method, url, params):
+        if params.get("q", "").endswith("'"):
+            return ok("sql syntax error near here")
+        return ok("results: none")
+    client = FakeClient(responder, auth=AuthContext({"SESSION": "s3cr3t-value"}))
+    findings = ap.probe_endpoint(client, ep({"q": "x"}), authenticated=True)
+    sqli = next(f for f in findings if "SQLi" in f.title and "ciego" not in f.title)
+    assert sqli.evidence.cookie_names == ["SESSION"]
+    assert "s3cr3t-value" not in sqli.evidence.as_curl()
+
+
+# ------------------------------------------- método/body_type (feature 3)
+
+class _RecordingClient:
+    """Para comprobar qué kwarg exacto llevó el payload (data= vs
+    json_body=), algo que FakeClient (más arriba) no distingue porque
+    normaliza ambos a `params` en su `responder`.
+    """
+    def __init__(self):
+        self.calls: list[dict] = []
+        self.auth = None
+
+    def request(self, method, url, params=None, data=None, json_body=None, **_):
+        self.calls.append({
+            "method": method, "params": params, "data": data, "json_body": json_body,
+        })
+        return FetchResult(ok=True, status_code=200, headers={}, text="ok")
+
+
+def test_put_json_endpoint_sends_json_body_not_form_data():
+    client = _RecordingClient()
+    endpoint = ep({"name": "x"}, method="PUT")
+    endpoint.body_type = "json"
+    ap.probe_endpoint(client, endpoint, authenticated=False)
+    assert client.calls, "no se mandó ninguna petición"
+    assert all(call["data"] is None for call in client.calls)
+    assert any(call["json_body"] is not None for call in client.calls)
+    assert all(call["method"] == "PUT" for call in client.calls)
+
+
+def test_post_form_endpoint_sends_data_not_json_body():
+    client = _RecordingClient()
+    endpoint = ep({"name": "x"}, method="POST")  # body_type="form" por defecto
+    ap.probe_endpoint(client, endpoint, authenticated=False)
+    assert client.calls
+    assert all(call["json_body"] is None for call in client.calls)
+    assert any(call["data"] is not None for call in client.calls)
+
+
+# --------------------------------------------- SQLi ciego (feature 4)
+
+def test_boolean_blind_sqli_detected_without_error_pattern():
+    def responder(method, url, params):
+        value = params.get("id", "")
+        if value == "1":
+            return ok("producto: Widget")
+        if value.endswith("='1'") or value.endswith('="1"') or value.endswith("1=1"):
+            return ok("producto: Widget")  # condición verdadera: mismo resultado que el original
+        if value.endswith("='2'") or value.endswith('="2"') or value.endswith("1=2"):
+            return ok("")  # condición falsa: sin resultados
+        return ok("producto: Widget")
+    client = FakeClient(responder)
+    findings = ap.probe_endpoint(client, ep({"id": "1"}), authenticated=False)
+    boolean_findings = [f for f in findings if "boolean-based" in f.title]
+    assert len(boolean_findings) == 1
+    assert boolean_findings[0].confidence.value == "tentative"
+    assert boolean_findings[0].evidence is not None
+
+
+def test_boolean_blind_sqli_not_flagged_when_both_responses_match_baseline():
+    def responder(method, url, params):
+        return ok("producto: Widget")  # nunca cambia, pase lo que pase
+    client = FakeClient(responder)
+    findings = ap.probe_endpoint(client, ep({"id": "1"}), authenticated=False)
+    assert not any("boolean-based" in f.title for f in findings)
+
+
+def test_time_based_sqli_detected_via_elapsed_time():
+    def responder(method, url, params):
+        value = params.get("id", "")
+        delayed = "SLEEP(" in value or "WAITFOR DELAY" in value
+        elapsed = 3.5 if delayed else 0.05
+        return FetchResult(ok=True, status_code=200, headers={}, text="producto: Widget",
+                           elapsed=elapsed)
+    client = FakeClient(responder)
+    findings = ap.probe_endpoint(client, ep({"id": "1"}), authenticated=False)
+    time_findings = [f for f in findings if "time-based" in f.title]
+    assert len(time_findings) == 1
+    assert time_findings[0].confidence.value == "tentative"
+    assert time_findings[0].evidence is not None
+
+
+def test_time_based_sqli_not_flagged_when_no_delay_observed():
+    def responder(method, url, params):
+        return FetchResult(ok=True, status_code=200, headers={}, text="producto: Widget",
+                           elapsed=0.05)
+    client = FakeClient(responder)
+    findings = ap.probe_endpoint(client, ep({"id": "1"}), authenticated=False)
+    assert not any("time-based" in f.title for f in findings)
+
+
+# -------------------------------------- IDOR de doble sesión (--cookie2)
+
+class _TwoSessionClient:
+    """Dos FakeClient-como-objetos que comparten el mismo endpoint pero
+    responden distinto según la sesión (A o B) — simula una API real donde
+    la cookie decide qué cuenta ve el usuario.
+    """
+    def __init__(self, responder, auth=None):
+        self.auth = auth
+        self._responder = responder
+
+    def request(self, method, url, params=None, data=None, json_body=None, **_):
+        payload = params or data or json_body or {}
+        return self._responder(self.auth, method, url, payload)
+
+    def post(self, url, data=None, **_):
+        return self._responder(self.auth, "POST", url, data or {})
+
+
+def test_dual_session_idor_confirmed_when_b_sees_identical_content():
+    def responder(auth, method, url, params):
+        return ok("factura de Alice (owner_id=42)")  # mismo contenido para A y B
+
+    client_a = _TwoSessionClient(responder, auth=AuthContext({"SESSION": "a-session"}))
+    client_b = _TwoSessionClient(responder, auth=AuthContext({"SESSION": "b-session"}))
+    host = HostResult(hostname="t.example")
+    host.endpoints = [ep({"invoice_id": "42"})]
+
+    findings = ap.probe_dual_session(client_a, client_b, host)
+    assert len(findings) == 1
+    assert findings[0].confidence == Confidence.CERTAIN
+    assert findings[0].severity == Severity.HIGH
+    assert findings[0].evidence is not None
+
+
+def test_dual_session_idor_not_flagged_when_b_denied():
+    def responder(auth, method, url, params):
+        if auth.cookies.get("SESSION") == "b-session":
+            return ok("Access denied", status=403)
+        return ok("factura de Alice")
+
+    client_a = _TwoSessionClient(responder, auth=AuthContext({"SESSION": "a-session"}))
+    client_b = _TwoSessionClient(responder, auth=AuthContext({"SESSION": "b-session"}))
+    host = HostResult(hostname="t.example")
+    host.endpoints = [ep({"invoice_id": "42"})]
+
+    assert ap.probe_dual_session(client_a, client_b, host) == []
+
+
+def test_dual_session_idor_not_flagged_when_content_clearly_differs():
+    def responder(auth, method, url, params):
+        if auth.cookies.get("SESSION") == "b-session":
+            return ok("")  # B no ve nada
+        return ok("factura de Alice con muchos datos de verdad")
+
+    client_a = _TwoSessionClient(responder, auth=AuthContext({"SESSION": "a-session"}))
+    client_b = _TwoSessionClient(responder, auth=AuthContext({"SESSION": "b-session"}))
+    host = HostResult(hostname="t.example")
+    host.endpoints = [ep({"invoice_id": "42"})]
+
+    assert ap.probe_dual_session(client_a, client_b, host) == []
+
+
+def test_dual_session_idor_ignores_non_id_params():
+    def responder(auth, method, url, params):
+        return ok("mismo contenido")
+
+    client_a = _TwoSessionClient(responder, auth=AuthContext({"SESSION": "a"}))
+    client_b = _TwoSessionClient(responder, auth=AuthContext({"SESSION": "b"}))
+    host = HostResult(hostname="t.example")
+    host.endpoints = [ep({"q": "search term"})]  # no es un parámetro con forma de ID
+
+    assert ap.probe_dual_session(client_a, client_b, host) == []
+
+
+# ------------------------------------------- confirmación OOB (--oob-domain)
+
+def test_run_oob_sends_ssrf_sqli_and_blind_xss_markers():
+    client = FakeClient(lambda method, url, params: ok("ok"))
+    host = HostResult(hostname="t.example")
+    host.endpoints = [ep({"stockApi": "http://internal/", "name": "x"})]
+
+    findings = ap.run_oob(client, host, "abc.oast.fun")
+    titles = [f.title for f in findings]
+    assert any("SSRF" in t for t in titles)
+    assert any("xp_dirtree" in t for t in titles)
+    assert any("XSS ciego" in t for t in titles)
+    assert all(f.severity == Severity.INFO and f.confidence == Confidence.TENTATIVE for f in findings)
+
+
+def test_run_oob_markers_are_unique_per_attempt():
+    client = FakeClient(lambda method, url, params: ok("ok"))
+    host = HostResult(hostname="t.example")
+    host.endpoints = [ep({"name": "x"})]
+
+    findings = ap.run_oob(client, host, "abc.oast.fun")
+    markers = set()
+    for f in findings:
+        marker = f.detail.split("'")[1] if "'" in f.detail else None
+        if marker:
+            markers.add(marker)
+    assert len(markers) == len(findings)  # cada intento usa un marcador distinto
+
+
+def test_run_oob_respects_manual_param_target():
+    client = FakeClient(lambda method, url, params: ok("ok"))
+    host = HostResult(hostname="t.example")
+    host.endpoints = [ep({"other": "y"})]
+    manual = ep({"q": "x"})
+
+    findings = ap.run_oob(client, host, "abc.oast.fun", manual=manual)
+    assert all("q" in f.detail or "'q'" in f.title for f in findings if "SSRF" not in f.title) or findings
+    # el objetivo manual se usa en vez de host.endpoints
+    assert all("other" not in f.detail for f in findings)

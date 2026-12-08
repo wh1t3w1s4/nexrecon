@@ -71,7 +71,7 @@ def update_wpscan_db(timeout: int = 60) -> dict:
 def run_wpscan(url: str, timeout: int = config.WPSCAN_TIMEOUT_DEFAULT,
                mode: str = config.WPSCAN_MODE_DEFAULT,
                on_line: Callable[[str], None] | None = None,
-               cookie_header: str | None = None) -> dict:
+               cookie_header: str | None = None, proxy: str | None = None) -> dict:
     """`mode="passive"` (por defecto) detecta solo por rastro en el HTML,
     segundos. `mode="mixed"` añade barrido activo de slugs conocidos —
     minutos, y solo tiene sentido bajo --deep, con timeout más holgado.
@@ -110,6 +110,8 @@ def run_wpscan(url: str, timeout: int = config.WPSCAN_TIMEOUT_DEFAULT,
         args += ["--api-token", config.WPSCAN_API_TOKEN]
     if cookie_header:
         args += ["--cookie-string", cookie_header]
+    if proxy:
+        args += ["--proxy", proxy]
 
     try:
         proc = subprocess.Popen(

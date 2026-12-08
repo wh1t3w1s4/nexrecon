@@ -109,6 +109,18 @@ API_SENSITIVE_HINTS = (
     "debug", "config", "swagger", "openapi", "graphql", "account",
 )
 
+# Rutas habituales donde una app publica su especificación OpenAPI/Swagger
+# (relativas a la raíz, probadas tal cual — pocas peticiones, siempre
+# corre, no depende del gate de API_PROBE_PATHS porque una spec puede
+# vivir fuera de cualquier árbol /api).
+OPENAPI_PROBE_PATHS = (
+    "openapi.json", "swagger.json", "v2/api-docs", "v3/api-docs",
+    "api-docs", "swagger/v1/swagger.json", "api/swagger.json",
+    "api/openapi.json", ".well-known/openapi.json",
+)
+# Rutas habituales de un endpoint GraphQL.
+GRAPHQL_PROBE_PATHS = ("graphql", "api/graphql", "v1/graphql", "graphiql")
+
 USER_AGENTS = [
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Safari/605.1.15",
@@ -127,6 +139,14 @@ class VulnEntry:
     cve: str
     description: str
     reference: str
+    # "" (por defecto) = vulnerable toda versión < fixed_in, como siempre. Puesto, en
+    # cambio, exige además detected >= vulnerable_from: hay CVEs que solo afectan a un
+    # rango concreto de versiones recientes (p. ej. una regresión introducida en una
+    # versión y corregida poco después), no "todo lo anterior al fix" — sin este límite
+    # inferior, una versión mucho más antigua que nunca tuvo el código afectado se
+    # marcaba igual de "vulnerable", un falso positivo confirmado contra targets reales
+    # con Apache httpd viejo (ver CVE-2021-41773/42013 más abajo).
+    vulnerable_from: str = ""
 
 
 VULN_DB: list[VulnEntry] = [
@@ -146,16 +166,24 @@ VULN_DB: list[VulnEntry] = [
               "Desbordamiento de búfer en el resolver DNS interno",
               "https://nvd.nist.gov/vuln/detail/CVE-2021-23017"),
     VulnEntry("Apache", "2.4.51", "", "CVE-2021-41773,CVE-2021-42013",
-              "Path traversal / RCE en mod_cgi (versiones 2.4.49-2.4.50)",
-              "https://nvd.nist.gov/vuln/detail/CVE-2021-42013"),
+              "Path traversal / RCE en mod_cgi (SOLO versiones 2.4.49-2.4.50 — ver "
+              "vulnerable_from, no toda versión anterior a 2.4.51)",
+              "https://nvd.nist.gov/vuln/detail/CVE-2021-42013", vulnerable_from="2.4.49"),
     VulnEntry("Lodash", "4.17.21", "", "CVE-2020-8203,CVE-2019-10744",
               "Prototype Pollution",
               "https://nvd.nist.gov/vuln/detail/CVE-2020-8203"),
     VulnEntry("OpenSSL", "1.0.1g", "", "CVE-2014-0160",
-              "Heartbleed — fuga de memoria del proceso",
-              "https://nvd.nist.gov/vuln/detail/CVE-2014-0160"),
-    VulnEntry("PHP", "5.6.40", "", "CVE-2019-11043",
-              "RCE en php-fpm bajo nginx con rutas concretas",
+              "Heartbleed — fuga de memoria del proceso (la extensión heartbeat que "
+              "introduce el bug no existe antes de la rama 1.0.1 — ver vulnerable_from)",
+              "https://nvd.nist.gov/vuln/detail/CVE-2014-0160", vulnerable_from="1.0.1"),
+    VulnEntry("PHP", "7.1.33", "7.1.", "CVE-2019-11043",
+              "RCE en php-fpm bajo nginx con rutas concretas (rama 7.1.x)",
+              "https://nvd.nist.gov/vuln/detail/CVE-2019-11043"),
+    VulnEntry("PHP", "7.2.24", "7.2.", "CVE-2019-11043",
+              "RCE en php-fpm bajo nginx con rutas concretas (rama 7.2.x)",
+              "https://nvd.nist.gov/vuln/detail/CVE-2019-11043"),
+    VulnEntry("PHP", "7.3.11", "7.3.", "CVE-2019-11043",
+              "RCE en php-fpm bajo nginx con rutas concretas (rama 7.3.x)",
               "https://nvd.nist.gov/vuln/detail/CVE-2019-11043"),
     VulnEntry("Drupal", "7.58", "", "CVE-2018-7600",
               "Drupalgeddon2 — RCE no autenticado vía renderizado de formularios",
@@ -183,13 +211,13 @@ VULN_DB: list[VulnEntry] = [
               "https://nvd.nist.gov/vuln/detail/CVE-2018-12613"),
 ]
 
-# Limitación conocida del modelo: VULN_DB solo soporta "vulnerable si la
-# versión detectada es menor que una versión con fix" — no cubre casos
-# de versión exacta comprometida sin relación con un "fix" posterior,
+# Limitación conocida del modelo: "vulnerable si la versión detectada es
+# menor que una versión con fix" (+ `vulnerable_from` opcional para acotar
+# el rango inferior, ver `VulnEntry`) sigue sin cubrir un caso distinto:
+# una versión EXACTA comprometida sin relación con un "fix" posterior,
 # como el backdoor de vsftpd 2.3.4 (una build concreta troyanizada, no
-# un bug corregido en una versión posterior). Esos casos requerirían un
-# tipo de entrada distinto (match exacto en vez de "menor que"); no están
-# cubiertos todavía.
+# un bug corregido en una versión posterior). Ese caso requeriría un tipo
+# de entrada distinto (match exacto, no un rango); no está cubierto todavía.
 
 
 # Anotaciones de registros DNS (equivalente a interpretar_registro en bash)
@@ -256,3 +284,104 @@ BYPASS_403_HEADERS = [
     "X-Original-URL", "X-Rewrite-URL", "X-Forwarded-For",
     "X-Forwarded-Host", "X-Custom-IP-Authorization", "Referer",
 ]
+
+# Puertos de Shodan InternetDB (`IpIntel.shodan_ports`, ya se consulta siempre)
+# que apuntan a un servicio de administración, no a la web pública. Solo tiene
+# sentido mirarlos si la IP es el origen real (ver `ip_intel.assess_exposed_ports`
+# — se omite entera si hay un CDN/proxy detectado delante: cualquier puerto ahí
+# es del CDN, no del target). Puerto -> (nombre del servicio, severidad).
+SHODAN_ADMIN_PORTS: dict[int, tuple[str, str]] = {
+    21: ("FTP", "medium"),
+    23: ("Telnet", "high"),
+    445: ("SMB", "high"),
+    1433: ("MSSQL", "medium"),
+    2375: ("Docker API (sin TLS)", "critical"),
+    2379: ("etcd", "critical"),
+    3306: ("MySQL", "medium"),
+    5432: ("PostgreSQL", "medium"),
+    5900: ("VNC", "high"),
+    5984: ("CouchDB", "high"),
+    6379: ("Redis", "high"),
+    9200: ("Elasticsearch", "high"),
+    9300: ("Elasticsearch (transporte)", "high"),
+    11211: ("Memcached", "high"),
+    27017: ("MongoDB", "critical"),
+}
+# Puertos alternativos donde suele colgar un panel/servicio web administrativo
+# por separado del sitio principal — se comprueba con una petición GET simple.
+# Ya NO es el único criterio: `assess_exposed_ports` prueba TODOS los puertos
+# de Shodan que no estén en SHODAN_ADMIN_PORTS, esta tupla queda solo para
+# referencia/documentación de los más habituales.
+SHODAN_ALT_HTTP_PORTS = (8080, 8443, 8000, 8008, 8081, 8888, 9090, 10000)
+
+# Firmas de contenido para distinguir un panel de administración REAL de un
+# simple "hay algo web en este puerto" (bug real reportado en labs: un Plesk
+# en el 8880 solo salía como "servicio web adicional" genérico, no como panel
+# — 8880 ni siquiera estaba en SHODAN_ALT_HTTP_PORTS). Clave: subcadena en
+# minúsculas buscada en el cuerpo de la respuesta; valor: nombre a mostrar.
+# No exhaustivo — se amplía según lo que aparezca en targets reales.
+PANEL_SIGNATURES: dict[str, str] = {
+    "plesk": "Plesk",
+    "cpanel": "cPanel/WHM",
+    "webmin": "Webmin",
+    "phpmyadmin": "phpMyAdmin",
+    "pgadmin": "pgAdmin",
+    "grafana": "Grafana",
+    "jenkins": "Jenkins",
+    "portainer": "Portainer",
+    "kibana": "Kibana",
+    "proxmox virtual environment": "Proxmox VE",
+    "vmware esxi": "VMware ESXi",
+    "synology dsm": "Synology DSM",
+    "rabbitmq management": "RabbitMQ Management",
+    "zabbix": "Zabbix",
+    "nagios": "Nagios",
+    "roundcube": "Roundcube Webmail",
+    "adminer": "Adminer",
+    "rancher": "Rancher",
+}
+
+# URLs históricas (Wayback Machine, modules/historical_urls.py): API pública
+# de terceros sin clave, nunca recibe la cookie de --cookie (igual que
+# crt.sh/Shodan). Más valor en bug bounty (superficie real con historia) que
+# en labs/CTFs (sin historial). `--no-archive` para desactivarlo.
+ARCHIVE_ENABLED = os.environ.get("NEXRECON_ARCHIVE", "1") != "0"
+ARCHIVE_TIMEOUT = int(os.environ.get("NEXRECON_ARCHIVE_TIMEOUT", "20"))
+ARCHIVE_MAX_URLS = int(os.environ.get("NEXRECON_ARCHIVE_MAX_URLS", "2000"))  # filas crudas del CDX
+ARCHIVE_MAX_ENDPOINTS = 40  # tope tras filtrar/deduplicar, antes del chequeo de vida
+
+# `ipsort` (subprocess, modules/ip_intel.py): timeout configurable porque el
+# GeoIP/rDNS que hace por debajo depende de red de terceros (ip-api.com) y
+# puede tardar más de lo esperado bajo carga/rate-limit.
+IPSORT_TIMEOUT = int(os.environ.get("NEXRECON_IPSORT_TIMEOUT", "15"))
+
+# Nombres/palabras clave que SÍ representan un CDN o reverse-proxy real
+# delante del target (atacar sus puertos es atacar al CDN, no al objetivo).
+# Deliberadamente MÁS ESTRECHO que la lista completa de proveedores que
+# `ipsort` reconoce en rango IP/ASN (que incluye AWS/GCP/Azure/DigitalOcean/
+# OVH/Hetzner/Linode/Vultr/Alibaba/Scaleway/Contabo...) — esos son proveedores
+# de VPS/IaaS: si la IP del target cae ahí, en la inmensa mayoría de los casos
+# ES la máquina real (solo que alquilada), así que SÍ tiene sentido mirar sus
+# puertos — justo lo que `assess_exposed_ports` existe para encontrar. Solo
+# estos, los de borde/reverse-proxy, implican que la IP no es el origen.
+CDN_REVERSE_PROXY_NAMES = (
+    "cloudflare", "akamai", "fastly", "imperva", "incapsula", "sucuri",
+    "stackpath", "cloudfront", "front door", "edgecast", "limelight",
+    "keycdn", "bunny", "ddos-guard", "arvancloud",
+)
+
+# Metadatos OAuth 2.0 Authorization Server (RFC 8414) / OpenID Connect
+# Discovery — documentos JSON bien conocidos que anuncian TODOS los
+# endpoints del flujo. Ya aparecen como hit de fuzzing normal; esto además
+# lee su contenido. openid-configuration es el más común (OIDC), pero
+# oauth-authorization-server (RFC 8414 puro, sin OIDC) también se ve.
+OAUTH_METADATA_PROBE_PATHS = (
+    ".well-known/openid-configuration",
+    ".well-known/oauth-authorization-server",
+)
+OAUTH_METADATA_ENDPOINT_KEYS = (
+    "authorization_endpoint", "token_endpoint", "userinfo_endpoint",
+    "jwks_uri", "introspection_endpoint", "revocation_endpoint",
+    "registration_endpoint", "device_authorization_endpoint",
+    "end_session_endpoint", "pushed_authorization_request_endpoint",
+)

@@ -4,7 +4,7 @@ La sola presencia de `--cookie` activa el modo; no hay flag booleano aparte.
 
 Reglas de seguridad (el valor de la cookie es una sesión viva):
 - Solo se envía al dominio objetivo y sus subdominios (nunca a crt.sh,
-  Shodan, ipinfo u otros terceros que usa el mismo HttpClient).
+  Shodan, ipsort u otros terceros que usa el mismo HttpClient).
 - Nunca se escribe en los reportes: solo los NOMBRES de las cookies.
   `redact()` es una segunda red por si algún valor se cuela en texto
   libre (salida de una herramienta externa, un Set-Cookie que la

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "nexrecon"
-version = "0.4.0"
+version = "0.5.0"
 description = "Herramienta de reconocimiento web (recon automatizado, análisis de postura de seguridad)"
 authors = [{ name = "w1s4" }]
 requires-python = ">=3.10"

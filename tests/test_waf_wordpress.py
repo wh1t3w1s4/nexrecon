@@ -82,3 +82,35 @@ def test_generic_nonzero_exit_without_output_is_still_an_error(monkeypatch):
     result = ww.run_wpscan("http://t.example", timeout=90)
     assert result["timed_out"] is False
     assert "código 2" in result["error"]
+
+
+def test_proxy_flag_passed_to_wpscan(monkeypatch):
+    captured = {}
+
+    class FakeProc2(FakeProc):
+        pass
+
+    def fake_popen(args, **kwargs):
+        captured["args"] = args
+        return FakeProc2([], returncode=0)
+
+    monkeypatch.setattr(ww.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(ww.time, "monotonic", lambda: 0)
+
+    ww.run_wpscan("http://t.example", timeout=90, proxy="http://127.0.0.1:8080")
+    assert "--proxy" in captured["args"]
+    assert captured["args"][captured["args"].index("--proxy") + 1] == "http://127.0.0.1:8080"
+
+
+def test_no_proxy_flag_when_not_configured(monkeypatch):
+    captured = {}
+
+    def fake_popen(args, **kwargs):
+        captured["args"] = args
+        return FakeProc([], returncode=0)
+
+    monkeypatch.setattr(ww.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(ww.time, "monotonic", lambda: 0)
+
+    ww.run_wpscan("http://t.example", timeout=90)
+    assert "--proxy" not in captured["args"]

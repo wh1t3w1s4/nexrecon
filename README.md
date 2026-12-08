@@ -2,7 +2,14 @@
 
 # Nexrecon
 
-Herramienta de reconocimiento web en Python para pentesting y bug bounty. Cubre desde el reconocimiento pasivo (DNS, WHOIS, ASN/PTR, certificados TLS) hasta el activo (fingerprinting, fuzzing, endpoints y secretos filtrados, subdominios, sondas de detección de SQLi/XSS/SSTI/IDOR/SSRF), cruzando los hallazgos contra bases de vulnerabilidades y priorizándolos por explotabilidad real (EPSS/CISA KEV).
+Herramienta de reconocimiento web en Python para pentesting y labs autorizados
+(PortSwigger, HTB, CTFs). Cubre desde el reconocimiento pasivo (DNS, WHOIS,
+ASN/PTR, subdominios, certificados TLS) hasta el activo (fingerprinting,
+fuzzing, descubrimiento de endpoints y secretos filtrados, sondas de
+detección de SQLi/XSS/SSTI/IDOR/SSRF), cruzando los hallazgos contra bases
+de vulnerabilidades y priorizándolos por explotabilidad real (EPSS/CISA KEV).
+
+Nace como una reescritura de [Web-Recon](https://github.com/wh1t3w1s4/Web-Recon), pero ya la ha superado con creces.
 
 ## Instalación
 
@@ -14,7 +21,8 @@ pip install -e .   # para tener el comando `nexrecon` disponible en el PATH
 ```
 
 Dependencias externas: `ffuf`, `subfinder`,
-`whatweb`, `wafw00f`, `wpscan`, `whois`, `ipinfo` deben
+`whatweb`, `wafw00f`, `wpscan`, `whois` y
+[`ipsort`](https://github.com/wh1t3w1s4/ipsort) deben
 estar en el PATH.
 
 ## Uso
@@ -38,6 +46,12 @@ python3 -m nexrecon.cli ejemplo.com
 | `--no-osv` | Desactiva la consulta a OSV.dev (API pública externa). Útil en redes air-gapped/offline |
 | `--no-cve-intel` | Desactiva la priorización por EPSS/CISA KEV (APIs públicas externas) |
 | `--no-api-fuzz` | Desactiva el fuzz de superficie de API (api-endpoints.txt) |
+| `--proxy http://127.0.0.1:8080` | Enruta el tráfico hacia el objetivo (HttpClient, ffuf, nuclei, wpscan, whatweb) por este proxy (Burp/ZAP) para inspeccionarlo. Las consultas a terceros (crt.sh, Shodan, OSV.dev, EPSS/KEV...) nunca pasan por aquí |
+| `--no-archive` | Desactiva la búsqueda de URLs históricas en Wayback Machine |
+| `--rate-limit N` | Máximo de peticiones/segundo hacia el objetivo (HttpClient, ffuf `-rate`, nuclei `-rate-limit`). Sin límite por defecto |
+| `--scope fichero.txt` | Líneas `host:<patrón>` / `path:<patrón>` (comodines) a EXCLUIR del escaneo. Las rutas de logout habituales se excluyen siempre, con o sin este flag |
+| `--cookie2 "A=1; B=2"` | Segunda sesión (requiere `--cookie`): bajo `--active-probes`, repite cada petición de la sesión A con la sesión B y confirma IDOR si B ve lo mismo que A — control de acceso roto con dos identidades reales, no una suposición de ID vecino |
+| `--oob-domain xxxx.oast.fun` | Dominio propio de un receptor OOB (interactsh/requestrepo/Burp Collaborator). Bajo `--active-probes`, manda payloads de SSRF/SQLi/XSS ciego con un subdominio único por intento — revisa tú mismo el panel del receptor |
 
 ## Qué incluye ya
 
@@ -69,18 +83,66 @@ python3 -m nexrecon.cli ejemplo.com
   siempre activa.
 - Recon autenticado (`--cookie`): sesión acotada al dominio objetivo,
   nunca se guardan los valores en los reportes.
-- `--active-probes`: sondas de detección (no explotación) de SQLi, XSS
-  reflejado, SSTI (varios motores de plantillas), IDOR, open redirect, LFI
-  y candidatos a SSRF sobre los endpoints descubiertos.
+- `--proxy`: enruta el tráfico hacia el objetivo por Burp/ZAP u otro proxy
+  de inspección, sin desviar por él las consultas a terceros (crt.sh,
+  Shodan, OSV.dev, EPSS/CISA KEV).
+- `--active-probes`: sondas de detección (no explotación) de SQLi (error-based,
+  boolean-blind y time-based), XSS reflejado, SSTI (varios motores de
+  plantillas), IDOR, open redirect, LFI y candidatos a SSRF sobre los
+  endpoints descubiertos, respetando el método y el tipo de body real de
+  cada uno (form/JSON). Cada hallazgo lleva una PoC reproducible (petición
+  exacta + fragmento de respuesta) como comando `curl` listo para copiar
+  en el reporte, sin incluir nunca el valor de la cookie de sesión.
+- `--cookie2`: IDOR de doble sesión bajo `--active-probes` — repite la
+  misma petición (mismo ID, sin adivinar un vecino) con una segunda sesión
+  real; si ve lo mismo que la primera, es control de acceso roto
+  confirmado (CERTAIN/FIRM), no una suposición.
+- `--oob-domain`: confirmación fuera de banda bajo `--active-probes` —
+  manda un marcador único (subdominio propio) por intento en candidatos
+  de SSRF, un payload de SQLi ciego vía `xp_dirtree` (MSSQL) y un payload
+  de XSS ciego/almacenado (`<script src>`). Nexrecon nunca consulta tu
+  receptor OOB por su cuenta: cada hallazgo queda en INFO con su marcador,
+  para que lo confirmes tú mismo en tu panel (interactsh/requestrepo/Burp
+  Collaborator).
+- `--rate-limit`/`--scope`: control de ritmo (peticiones/segundo hacia el
+  objetivo, propagado también a ffuf/nuclei) y alcance (fichero de
+  exclusión por host/ruta, con comodines). Las rutas de logout habituales
+  se excluyen siempre, con o sin `--scope`, para que un escaneo
+  autenticado no se quede sin sesión a mitad de camino.
+- URLs históricas vía Wayback Machine (`--no-archive` para desactivarlo):
+  endpoints con parámetros de hace años, olvidados por la navegación y el
+  fuzzing normales pero que a veces siguen respondiendo — se verifica cuál
+  sigue vivo antes de añadirlo al reporte.
+- Puertos de Shodan InternetDB más allá de "cuáles están abiertos": puertos
+  de administración expuestos por número (Redis, MongoDB, Elasticsearch,
+  Docker API...) y, en cualquier otro puerto, una comprobación real de
+  contenido (no solo "responde o no") que distingue un panel de
+  administración conocido (Plesk, cPanel, Webmin, phpMyAdmin, Grafana,
+  Jenkins, Portainer, Kibana...) de un servicio web genérico — solo cuando
+  la IP es el origen real (se omite entera si hay un CDN/reverse-proxy
+  delante, nunca por estar simplemente alojada en un proveedor cloud/VPS).
 - Modelo de confianza (`Confidence`: certain/firm/tentative) independiente
   de la severidad en cada hallazgo, que modula el score de postura.
 - Priorización de CVEs vía EPSS (FIRST.org) y CISA KEV (`--no-cve-intel`
   para desactivarlo): orden "arreglar primero" — explotación activa
   confirmada (KEV) antes que nada, luego probabilidad de explotación
   (EPSS) descendente, independiente de la severidad.
-- Descubrimiento de superficie de API (`--no-api-fuzz` para desactivarlo):
-  gate barato antes de fuzzear con `api-endpoints.txt`; detecta rutas
-  sensibles por nombre y candidatos a control de acceso roto.
+- Descubrimiento de superficie de API: especificación OpenAPI/Swagger si la
+  app la publica (documenta toda la superficie real, método y tipo de body
+  incluidos), GraphQL (introspección estándar — si está habilitada, además
+  comprueba si el endpoint acepta queries vía GET, riesgo de CSRF),
+  metadatos OAuth 2.0/OIDC (`.well-known/openid-configuration` y
+  `.well-known/oauth-authorization-server` — vuelca cada endpoint que
+  anuncian: autorización, token, introspección, revocación, registro de
+  clientes...) y (`--no-api-fuzz` para desactivar solo esta parte) gate
+  barato antes de fuzzear con `api-endpoints.txt`; detecta rutas sensibles
+  por nombre y candidatos a control de acceso roto.
+- Ficheros/rutas sensibles conocidos (`.git/HEAD` con recomendación de
+  `git-dumper`, `.env`, `.DS_Store`, `phpinfo.php`, `server-status`,
+  `actuator/env`, `.svn/entries`, `web.config`, backups `.zip`/`.sql`),
+  validados siempre por firma de CONTENIDO real, nunca solo por código de
+  estado — evita los falsos positivos de apps que devuelven 200 para
+  cualquier ruta.
 - Certificado TLS leído en vivo (no vía crt.sh): caducidad, autofirma y
   nombres adicionales (SAN) — sobre el dominio raíz y cada subdominio.
 - Integración opcional con `nuclei` (`--nuclei`/`-d`).

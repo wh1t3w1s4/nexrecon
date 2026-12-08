@@ -58,9 +58,10 @@ def fetch_epss(client: HttpClient, cves: list[str],
     for i in range(0, len(cves), config.EPSS_CHUNK):
         chunk = cves[i:i + config.EPSS_CHUNK]
         try:
+            # bypass_proxy: FIRST.org (EPSS) es un tercero, no el objetivo.
             res = client.request(
                 "GET", config.EPSS_API_URL,
-                params={"cve": ",".join(chunk)}, timeout=timeout,
+                params={"cve": ",".join(chunk)}, timeout=timeout, bypass_proxy=True,
             )
             if not res.ok or res.status_code != 200:
                 continue
@@ -80,7 +81,8 @@ def fetch_kev(client: HttpClient, timeout: int = config.CVE_INTEL_TIMEOUT) -> di
     feed entero (unos pocos MB), no hay endpoint de consulta por CVE.
     """
     try:
-        res = client.get(config.KEV_FEED_URL, timeout=timeout)
+        # bypass_proxy: CISA KEV es un tercero, no el objetivo.
+        res = client.get(config.KEV_FEED_URL, timeout=timeout, bypass_proxy=True)
         if not res.ok or res.status_code != 200:
             return {}
         data = json.loads(res.text)

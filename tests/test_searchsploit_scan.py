@@ -107,7 +107,7 @@ def test_confirmed_finding_is_firm_and_unconfirmed_is_tentative(monkeypatch):
         return [{"EDB-ID": "111", "Title": "Confirmado por CVE", "Type": "webapps"}]
 
     def fake_search_by_term(term, timeout=30):
-        return [{"EDB-ID": "222", "Title": "Sin confirmar por texto", "Type": "webapps"}]
+        return [{"EDB-ID": "222", "Title": "jQuery 1.0 - Sin confirmar por texto", "Type": "webapps"}]
 
     monkeypatch.setattr(ss, "search_by_cve", fake_search_by_cve)
     monkeypatch.setattr(ss, "search_by_term", fake_search_by_term)
@@ -124,3 +124,44 @@ def test_confirmed_finding_is_firm_and_unconfirmed_is_tentative(monkeypatch):
     assert confirmed.confidence == Confidence.FIRM
     assert unconfirmed.confidence == Confidence.TENTATIVE
     assert confirmed.confidence != unconfirmed.confidence
+
+
+# ---------------------------------------- filtro de ruido (nivel 2)
+
+def test_matches_tech_and_version_requires_whole_word_tech_name():
+    assert ss._matches_tech_and_version("Apache 2.4.49 - Path Traversal", "Apache", "2.4.49")
+    assert not ss._matches_tech_and_version("Apache Tomcat 7.x - RCE", "Apache", "2.4.25")
+
+
+def test_matches_tech_and_version_requires_major_minor_substring():
+    # Mismo producto en el nombre, pero una rama de versión totalmente
+    # distinta a la detectada: no debería contar como coincidencia.
+    assert not ss._matches_tech_and_version("Apache mod_ssl 2.8.7 - Buffer Overflow", "Apache", "2.4.25")
+
+
+def test_matches_tech_and_version_accepts_range_style_titles():
+    assert ss._matches_tech_and_version("Apache < 2.4.51 - Path Traversal & RCE", "Apache", "2.4.25")
+
+
+def test_unrelated_apache_products_filtered_out_of_unconfirmed_findings(monkeypatch):
+    from nexrecon.models import HostResult
+
+    monkeypatch.setattr(ss, "searchsploit_available", lambda: True)
+    monkeypatch.setattr(ss, "search_by_cve", lambda cve, timeout=30: [])
+
+    def fake_search_by_term(term, timeout=30):
+        return [
+            {"EDB-ID": "100", "Title": "Apache 2.4.49 - Path Traversal", "Type": "webapps"},
+            {"EDB-ID": "200", "Title": "Apache Tomcat 7.x - Remote Code Execution", "Type": "remote"},
+            {"EDB-ID": "300", "Title": "Apache mod_ssl 2.8.7 - Buffer Overflow", "Type": "remote"},
+        ]
+    monkeypatch.setattr(ss, "search_by_term", fake_search_by_term)
+
+    host = HostResult(hostname="t.example")
+    host.technologies = {"Apache": "2.4.25"}
+    findings = ss.gather_exploits_for_host(host)
+
+    titles = [f.title for f in findings]
+    assert any("2.4.49" in t for t in titles)
+    assert not any("Tomcat" in t for t in titles)
+    assert not any("mod_ssl" in t for t in titles)

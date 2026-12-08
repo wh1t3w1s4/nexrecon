@@ -36,11 +36,13 @@ from .modules import (
     fingerprint,
     fuzzing,
     headers_cookies,
+    historical_urls,
     ip_intel,
     nuclei_scan,
     osv,
     posture,
     searchsploit_scan,
+    sensitive_files,
     subdomains,
     takeover,
     tls_intel,
@@ -48,12 +50,13 @@ from .modules import (
     waf_wordpress,
 )
 from .report import html_report, json_report, markdown_report
+from .scope import EMPTY_SCOPE, ScopeRules, parse_scope_file
 
 console = Console()
 
 
 def print_banner() -> None:
-    console.print("[bold cyan]Nexrecon[/bold cyan] [yellow]v0.4.0[/yellow] — by w1s4\n")
+    console.print("[bold cyan]Nexrecon[/bold cyan] [yellow]v0.5.0[/yellow] — by w1s4\n")
 
 
 def detect_protocol(client: HttpClient, domain: str) -> str | None:
@@ -141,7 +144,9 @@ def evaluate_host(client: HttpClient, hostname: str, protocol: str | None = None
                   run_fuzzing: bool = True, verbose: bool = True,
                   deep: bool = False, use_nuclei: bool = False,
                   active_probes_on: bool = False, manual_param: Endpoint | None = None,
-                  api_fuzz_on: bool = True) -> HostResult:
+                  api_fuzz_on: bool = True, proxy: str | None = None,
+                  rate_limit: float | None = None, client2: HttpClient | None = None,
+                  oob_domain: str | None = None) -> HostResult:
     """Ejecuta todos los módulos de Fase 2 contra un host.
 
     `protocol=None` hace que se detecte por host: un subdominio puede
@@ -182,7 +187,7 @@ def evaluate_host(client: HttpClient, hostname: str, protocol: str | None = None
 
     cookie_header = client.auth.header if client.auth else None
 
-    ww_output = step("Fingerprinting (whatweb)", fingerprint.run_whatweb, base_url, cookie_header)
+    ww_output = step("Fingerprinting (whatweb)", fingerprint.run_whatweb, base_url, cookie_header, proxy)
     if fingerprint.is_cloudflare_block(ww_output):
         host.add_finding("Cloudflare challenge detectado", Severity.INFO,
                           "whatweb omitido para este host.", module="whatweb")
@@ -301,7 +306,7 @@ def evaluate_host(client: HttpClient, hostname: str, protocol: str | None = None
             host.wordpress = waf_wordpress.run_wpscan(
                 base_url, wp_timeout, wp_mode,
                 on_line=_on_wpscan_line if verbose else None,
-                cookie_header=cookie_header,
+                cookie_header=cookie_header, proxy=proxy,
             )
 
             # Superficie explícita del resultado: antes un timeout o un fallo
@@ -377,7 +382,7 @@ def evaluate_host(client: HttpClient, hostname: str, protocol: str | None = None
             if verbose:
                 console.print("[green][+] Ejecutando nuclei (puede tardar varios minutos)[/green]")
             raw_nuclei = step("nuclei en curso", nuclei_scan.run_nuclei, base_url,
-                               config.NUCLEI_MAX_SECONDS, cookie_header)
+                               config.NUCLEI_MAX_SECONDS, cookie_header, proxy, rate_limit)
             nuclei_findings = nuclei_scan.findings_from_nuclei(raw_nuclei)
             host.findings.extend(nuclei_findings)
             if verbose:
@@ -396,7 +401,7 @@ def evaluate_host(client: HttpClient, hostname: str, protocol: str | None = None
             )
         try:
             run = step("Fuzzing con ffuf", fuzzing.fuzz, base_url, wordlist, max_seconds,
-                       cookie_header)
+                       cookie_header, proxy, rate_limit)
         except FileNotFoundError as exc:
             run = fuzzing.FuzzRun(results=[])
             host.add_finding("Fuzzing omitido", Severity.INFO, str(exc), module="fuzzing")
@@ -465,14 +470,25 @@ def evaluate_host(client: HttpClient, hostname: str, protocol: str | None = None
     )
     host.findings.extend(disc_findings)
 
-    if run_fuzzing and api_fuzz_on:
-        api_findings = step(
-            "Descubriendo superficie de API",
-            api_discovery.discover, client, host, base_url, cookie_header,
-        )
-        host.findings.extend(api_findings)
-        if verbose and api_findings:
-            console.print(f"[red][!] API: {len(api_findings)} hallazgo(s)[/red]")
+    # Solo lectura, validado por firma de contenido (no solo status code):
+    # .git/HEAD, .env, .DS_Store, phpinfo.php, server-status, actuator/env,
+    # .svn/entries, web.config, backups .zip/.sql conocidos.
+    sensitive_findings = step(
+        "Buscando ficheros sensibles conocidos (.git, .env, backups...)",
+        sensitive_files.scan, client, base_url,
+    )
+    host.findings.extend(sensitive_findings)
+    if verbose and sensitive_findings:
+        console.print(f"[bold red][!] Ficheros sensibles: {len(sensitive_findings)} hallazgo(s)[/bold red]")
+
+    api_findings = step(
+        "Descubriendo superficie de API (OpenAPI/GraphQL/fuzzing)",
+        api_discovery.discover, client, host, base_url, cookie_header,
+        config.API_FUZZ_MAX_SECONDS, proxy, run_fuzzing and api_fuzz_on, rate_limit,
+    )
+    host.findings.extend(api_findings)
+    if verbose and api_findings:
+        console.print(f"[red][!] API: {len(api_findings)} hallazgo(s)[/red]")
 
     if active_probes_on:
         if verbose:
@@ -481,6 +497,16 @@ def evaluate_host(client: HttpClient, hostname: str, protocol: str | None = None
             "Sondas activas (SQLi/XSS/SSTI/IDOR/SSRF)",
             active_probes.run, client, host, manual_param,
         )
+        if client2:
+            probe_findings += step(
+                "IDOR de doble sesión (--cookie2)",
+                active_probes.probe_dual_session, client, client2, host,
+            )
+        if oob_domain:
+            probe_findings += step(
+                "Confirmación OOB (--oob-domain)",
+                active_probes.run_oob, client, host, oob_domain, manual_param,
+            )
         host.findings.extend(probe_findings)
         if verbose:
             real_findings = [f for f in probe_findings if f.severity != Severity.INFO]
@@ -512,8 +538,18 @@ def evaluate_host(client: HttpClient, hostname: str, protocol: str | None = None
 def run_phase2(client: HttpClient, result: ScanResult, subdomain_mode: bool,
                deep: bool = False, use_nuclei: bool = False,
                active_probes_on: bool = False, manual_param: Endpoint | None = None,
-               api_fuzz_on: bool = True) -> None:
+               api_fuzz_on: bool = True, proxy: str | None = None,
+               archive_enabled: bool = True, rate_limit: float | None = None,
+               scope_rules: ScopeRules | None = None, client2: HttpClient | None = None,
+               oob_domain: str | None = None) -> None:
     console.rule("[bold]Fase 2 — Reconocimiento activo[/bold]")
+    scope_rules = scope_rules or EMPTY_SCOPE
+
+    if not scope_rules.host_allowed(result.target):
+        console.print(
+            f"[bold red][!] {result.target} está excluido por --scope — nada que escanear[/bold red]"
+        )
+        return
 
     protocol = detect_protocol(client, result.target)
     if not protocol:
@@ -524,8 +560,59 @@ def run_phase2(client: HttpClient, result: ScanResult, subdomain_mode: bool,
     root_host = evaluate_host(client, result.target, protocol,
                                deep=deep, use_nuclei=use_nuclei,
                                active_probes_on=active_probes_on, manual_param=manual_param,
-                               api_fuzz_on=api_fuzz_on)
+                               api_fuzz_on=api_fuzz_on, proxy=proxy, rate_limit=rate_limit,
+                               client2=client2, oob_domain=oob_domain)
     result.hosts[result.target] = root_host
+
+    port_findings = []
+    for intel in result.ip_intel:
+        port_findings += ip_intel.assess_exposed_ports(client, intel)
+    if port_findings:
+        root_host.findings.extend(port_findings)
+        posture.compute_score(root_host)
+        for finding in port_findings:
+            console.print(f"[bold red][!] {finding.title}[/bold red]")
+
+    if archive_enabled and config.ARCHIVE_ENABLED and not subdomain_mode:
+        with console.status("[cyan]Buscando URLs históricas (Wayback Machine)...[/cyan]"):
+            archive_endpoints = historical_urls.discover(client, result.target)
+        by_host: dict[str, list[Endpoint]] = {}
+        for ep in archive_endpoints:
+            by_host.setdefault(urlparse(ep.url).hostname or "", []).append(ep)
+
+        root_matches = by_host.pop(result.target, [])
+        if root_matches:
+            existing_keys = {e.key for e in root_host.endpoints}
+            new_root = [e for e in root_matches if e.key not in existing_keys]
+            root_host.endpoints.extend(new_root)
+            if new_root:
+                root_host.add_finding(
+                    f"{len(new_root)} endpoint(s) con parámetros recuperados de Wayback Machine",
+                    Severity.LOW,
+                    "URLs indexadas en el pasado que ya no se encuentran por navegación/"
+                    "fuzzing normal, pero que todavía responden. Útiles como objetivo manual "
+                    "de --param para --active-probes.",
+                    module="historical_urls",
+                )
+                posture.compute_score(root_host)
+                console.print(
+                    f"[green][+] {len(new_root)} endpoint(s) recuperados de Wayback Machine "
+                    "para el dominio raíz[/green]"
+                )
+
+        # El resto son de subdominios — algunos todavía no tienen HostResult
+        # (se crea más abajo al evaluarlos, o aquí mismo si Wayback es la
+        # ÚNICA fuente que los conoce). Se fusionan con lo que haya cuando
+        # se evalúen, igual que `pending_findings` ya hace con takeover.
+        for hostname, eps in by_host.items():
+            host = result.get_or_create_host(hostname)
+            existing_keys = {e.key for e in host.endpoints}
+            host.endpoints.extend(e for e in eps if e.key not in existing_keys)
+        if by_host:
+            console.print(
+                f"[green][+] Wayback Machine: {sum(len(v) for v in by_host.values())} "
+                f"endpoint(s) vivos en {len(by_host)} subdominio(s)[/green]"
+            )
 
     if result.axfr_results:
         for ns, records in result.axfr_results.items():
@@ -581,6 +668,16 @@ def run_phase2(client: HttpClient, result: ScanResult, subdomain_mode: bool,
     )
     console.print(f"[green][+] {len(result.subdomains_alive)} subdominios vivos[/green]")
 
+    if scope_rules.excluded_hosts:
+        in_scope = [h for h in result.subdomains_alive if scope_rules.host_allowed(h)]
+        excluded_count = len(result.subdomains_alive) - len(in_scope)
+        if excluded_count:
+            console.print(
+                f"[dim]  {excluded_count} subdominio(s) excluidos por --scope, "
+                "no se evalúan[/dim]"
+            )
+        result.subdomains_alive = in_scope
+
     with (
         console.status(
             f"[blue]Evaluando subdomain takeover en {len(result.subdomains_merged)} "
@@ -607,12 +704,17 @@ def run_phase2(client: HttpClient, result: ScanResult, subdomain_mode: bool,
     console.rule("Comparación de postura de seguridad")
     if use_nuclei:
         console.print("[dim]  (nuclei solo se ejecuta sobre el dominio raíz)[/dim]")
-    # Un subdominio puede tener YA un hallazgo de takeover (y por tanto un
-    # HostResult provisional en result.hosts) y además responder a HTTP, con
-    # lo que también pasa por evaluate_host completo. Sin esto, la línea de
-    # abajo lo sobrescribiría y se perdería el hallazgo de takeover.
+    # Un subdominio puede tener YA un hallazgo de takeover y/o endpoints de
+    # Wayback Machine (y por tanto un HostResult provisional en result.hosts)
+    # y además responder a HTTP, con lo que también pasa por evaluate_host
+    # completo. Sin esto, la línea de abajo lo sobrescribiría y se perdería
+    # lo que ya tenía.
     pending_findings = {
         h: list(result.hosts[h].findings)
+        for h in result.subdomains_alive if h in result.hosts
+    }
+    pending_endpoints = {
+        h: list(result.hosts[h].endpoints)
         for h in result.subdomains_alive if h in result.hosts
     }
     with (
@@ -621,14 +723,19 @@ def run_phase2(client: HttpClient, result: ScanResult, subdomain_mode: bool,
     ):
         futures = {
             pool.submit(evaluate_host, client, sub, None, True, False, deep, False,
-                       api_fuzz_on=api_fuzz_on): sub
+                       api_fuzz_on=api_fuzz_on, proxy=proxy, rate_limit=rate_limit): sub
             for sub in result.subdomains_alive
         }
         for future in as_completed(futures):
             host = future.result()
-            extra = pending_findings.get(host.hostname)
-            if extra:
-                host.findings.extend(extra)
+            extra_findings = pending_findings.get(host.hostname)
+            extra_endpoints = pending_endpoints.get(host.hostname)
+            if extra_endpoints:
+                existing_keys = {e.key for e in host.endpoints}
+                host.endpoints.extend(e for e in extra_endpoints if e.key not in existing_keys)
+            if extra_findings:
+                host.findings.extend(extra_findings)
+            if extra_findings or extra_endpoints:
                 posture.compute_score(host)
             result.hosts[host.hostname] = host
             console.print(f"[dim]  ✓ {host.hostname} (score {host.score})[/dim]")
@@ -657,6 +764,45 @@ def render_posture_table(root_host: HostResult, sub_hosts: list[HostResult]) -> 
     console.print(table)
 
 
+def argparse_proxy(raw: str) -> str:
+    """`type=` para argparse de `--proxy`. Exige esquema — mismo motivo que
+    `active_probes.argparse_param`: un valor "a medias" (p. ej. solo
+    "127.0.0.1:8080") fallaría en silencio más tarde en cada subprocess
+    distinto, cada uno con su propio error confuso.
+    """
+    parsed = urlparse(raw)
+    if parsed.scheme not in ("http", "https", "socks5") or not parsed.netloc:
+        raise argparse.ArgumentTypeError(
+            f"'{raw}' no es una URL de proxy completa — se esperaba algo como "
+            "'http://127.0.0.1:8080' (esquemas soportados: http, https, socks5)"
+        )
+    return raw
+
+
+def argparse_rate_limit(raw: str) -> float:
+    try:
+        value = float(raw)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"'{raw}' no es un número") from None
+    if value <= 0:
+        raise argparse.ArgumentTypeError("--rate-limit debe ser mayor que 0")
+    return value
+
+
+def argparse_scope(raw: str) -> ScopeRules:
+    """`type=` para argparse de `--scope`: lee y parsea el fichero AQUÍ, no
+    en tiempo de escaneo — un fichero mal formado falla alto con un error
+    claro antes de arrancar, igual que `--param`/`--proxy`, en vez de
+    dejar el escaneo entero sin alcance en silencio.
+    """
+    try:
+        return parse_scope_file(raw)
+    except OSError as exc:
+        raise argparse.ArgumentTypeError(f"no se pudo leer '{raw}': {exc}") from exc
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"'{raw}': {exc}") from exc
+
+
 def build_argparser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="nexrecon", description="Nexrecon — reconocimiento web automatizado"
@@ -679,6 +825,8 @@ def build_argparser() -> argparse.ArgumentParser:
                          help="Desactiva la priorización por EPSS/CISA KEV")
     parser.add_argument("--no-api-fuzz", action="store_true",
                          help="Desactiva el fuzz de superficie de API (api-endpoints.txt)")
+    parser.add_argument("--no-archive", action="store_true",
+                         help="Desactiva la búsqueda de URLs históricas en Wayback Machine")
     parser.add_argument("--active-probes", action="store_true",
                          help="Sondas de detección activa (SQLi/XSS/SSTI/IDOR/SSRF/open "
                               "redirect/LFI). Nunca marca nada como explotado")
@@ -688,6 +836,28 @@ def build_argparser() -> argparse.ArgumentParser:
     parser.add_argument("--cookie", type=argparse_cookie, metavar='"NOMBRE=VALOR; ..."',
                          help="Recon autenticado: cookies de sesión a enviar al objetivo. "
                               "No aparecen en los reportes")
+    parser.add_argument("--proxy", type=argparse_proxy, metavar="http://127.0.0.1:8080",
+                         help="Enruta el tráfico HACIA EL OBJETIVO (HttpClient, ffuf, nuclei, "
+                              "wpscan, whatweb) por este proxy (p. ej. Burp/ZAP) para "
+                              "inspeccionarlo. Las consultas a terceros (crt.sh, Shodan, "
+                              "OSV.dev, EPSS/KEV...) nunca pasan por aquí")
+    parser.add_argument("--rate-limit", type=argparse_rate_limit, metavar="N",
+                         help="Máximo de peticiones/segundo HACIA EL OBJETIVO (HttpClient, "
+                              "ffuf -rate, nuclei -rate-limit). Sin límite por defecto")
+    parser.add_argument("--scope", type=argparse_scope, metavar="fichero.txt",
+                         help="Fichero de alcance: líneas 'host:<patrón>' o 'path:<patrón>' "
+                              "(comodines estilo fnmatch) a EXCLUIR del escaneo. Las rutas de "
+                              "logout habituales se excluyen siempre, con o sin este flag")
+    parser.add_argument("--cookie2", type=argparse_cookie, metavar='"NOMBRE=VALOR; ..."',
+                         help="Segunda sesión (requiere --cookie): bajo --active-probes, repite "
+                              "cada petición de la sesión A con esta sesión B y confirma IDOR "
+                              "si B ve exactamente lo mismo que A — la prueba estándar de "
+                              "control de acceso roto con dos identidades reales")
+    parser.add_argument("--oob-domain", metavar="xxxx.oast.fun",
+                         help="Dominio propio de un receptor OOB (interactsh/requestrepo/Burp "
+                              "Collaborator). Bajo --active-probes, añade payloads de SSRF/SQLi/"
+                              "XSS ciego con un subdominio único por intento hacia este dominio "
+                              "— revisa tú mismo el panel del receptor para confirmar cuál llegó")
     return parser
 
 
@@ -800,8 +970,18 @@ def main() -> None:
     if args.no_osv:
         config.OSV_ENABLED = False
 
+    if args.cookie2 and not args.cookie:
+        console.print("[bold red][!] --cookie2 requiere --cookie (es la sesión A contra la que comparar)[/bold red]")
+        sys.exit(2)
+
     auth = args.cookie  # None si no se pasó --cookie
-    client = HttpClient(auth=auth, scope_domain=args.target if auth else None)
+    scope_rules = args.scope or EMPTY_SCOPE
+    client = HttpClient(auth=auth, scope_domain=args.target if auth else None, proxy=args.proxy,
+                        rate_limit=args.rate_limit, scope_rules=scope_rules)
+    client2 = None
+    if args.cookie2:
+        client2 = HttpClient(auth=args.cookie2, scope_domain=args.target, proxy=args.proxy,
+                             rate_limit=args.rate_limit, scope_rules=scope_rules)
     active_probes_on = args.active_probes or args.param is not None
     result = ScanResult(target=args.target, mode="subdomain" if args.subdomain else "full",
                         authenticated=auth is not None,
@@ -810,10 +990,33 @@ def main() -> None:
     if auth:
         console.print(f"[bold yellow][!] Recon autenticado[/bold yellow] — cookies: {', '.join(auth.names)} "
                       "[dim](valores no se muestran ni se guardan)[/dim]\n")
+    if client2:
+        console.print(
+            f"[bold yellow][!] Sesión B (--cookie2)[/bold yellow] — cookies: {', '.join(args.cookie2.names)} "
+            "[dim](para IDOR de doble sesión bajo --active-probes)[/dim]\n"
+        )
     if active_probes_on:
         console.print(
             "[bold red][!] --active-probes activo[/bold red] — se enviarán payloads de "
             "detección (nunca de explotación) contra el dominio raíz.\n"
+        )
+    if args.proxy:
+        console.print(
+            f"[bold cyan][!] Tráfico hacia el objetivo enrutado por --proxy {args.proxy}[/bold cyan] "
+            "[dim](las consultas a terceros como crt.sh/Shodan/OSV.dev no pasan por aquí)[/dim]\n"
+        )
+    if args.rate_limit:
+        console.print(f"[bold cyan][!] Límite de ritmo: {args.rate_limit} petición(es)/segundo hacia el objetivo[/bold cyan]\n")
+    if args.scope:
+        console.print(
+            f"[bold cyan][!] --scope activo[/bold cyan] — "
+            f"{len(scope_rules.excluded_hosts)} host(s) y {len(scope_rules.excluded_paths)} "
+            "ruta(s) excluidos (más las rutas de logout, siempre excluidas)\n"
+        )
+    if args.oob_domain:
+        console.print(
+            f"[bold cyan][!] --oob-domain {args.oob_domain}[/bold cyan] — revisa tú mismo el panel "
+            "de tu receptor OOB para confirmar qué marcador llegó\n"
         )
     exit_code = 0
 
@@ -822,19 +1025,26 @@ def main() -> None:
         run_phase2(client, result, args.subdomain,
                    deep=args.deep, use_nuclei=args.nuclei or args.deep,
                    active_probes_on=args.active_probes or args.param is not None,
-                   manual_param=args.param, api_fuzz_on=not args.no_api_fuzz)
+                   manual_param=args.param, api_fuzz_on=not args.no_api_fuzz,
+                   proxy=args.proxy, archive_enabled=not args.no_archive,
+                   rate_limit=args.rate_limit, scope_rules=scope_rules,
+                   client2=client2, oob_domain=args.oob_domain)
 
         if config.CVE_INTEL_ENABLED and not args.no_cve_intel:
-            console.rule("[bold]Priorización de CVEs (EPSS + CISA KEV)[/bold]")
             cve_intel.enrich(client, result)
-            kev = [c for c in result.cve_intel.values() if c.kev]
-            if kev:
-                console.print(
-                    f"[bold red][!] {len(kev)} CVE(s) en el catálogo KEV — "
-                    "explotación activa conocida[/bold red]"
-                )
-            elif result.cve_intel:
-                console.print("[green][+] Ningún CVE del scan está en el catálogo KEV[/green]")
+            # Sin ningún CVE que priorizar (ni VULN_DB/OSV ni active-probes
+            # encontraron nada), esta sección quedaría vacía — se omite
+            # entera en vez de mostrar un título sin contenido debajo.
+            if result.cve_intel:
+                console.rule("[bold]Priorización de CVEs (EPSS + CISA KEV)[/bold]")
+                kev = [c for c in result.cve_intel.values() if c.kev]
+                if kev:
+                    console.print(
+                        f"[bold red][!] {len(kev)} CVE(s) en el catálogo KEV — "
+                        "explotación activa conocida[/bold red]"
+                    )
+                else:
+                    console.print("[green][+] Ningún CVE del scan está en el catálogo KEV[/green]")
     except KeyboardInterrupt:
         console.print("\n[bold red][!] Interrumpido por el usuario[/bold red]")
         exit_code = 130
@@ -844,6 +1054,8 @@ def main() -> None:
     finally:
         result.finish()
         client.close()
+        if client2:
+            client2.close()
         render_summary(result)
         if args.no_export:
             console.print("\n[dim]Exportación desactivada (-n)[/dim]")

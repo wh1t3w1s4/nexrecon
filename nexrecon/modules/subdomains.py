@@ -31,10 +31,12 @@ def run_subfinder(domain: str, timeout: int = 120) -> list[str]:
 
 
 def query_crtsh(client: HttpClient, domain: str, max_retries: int = 4) -> list[str]:
+    # bypass_proxy: crt.sh es un tercero, nunca el objetivo — no debe salir
+    # por --proxy (ese proxy es para inspeccionar tráfico HACIA el target).
     wait = 3
     for _attempt in range(max_retries):
         result = client.get(
-            f"https://crt.sh/?q=%25.{domain}&output=json", timeout=30
+            f"https://crt.sh/?q=%25.{domain}&output=json", timeout=30, bypass_proxy=True,
         )
         if result.ok and result.text.strip():
             try:
@@ -52,7 +54,7 @@ def query_crtsh(client: HttpClient, domain: str, max_retries: int = 4) -> list[s
         wait *= 2
 
     # Fallback CSV
-    result = client.get(f"https://crt.sh/?q=%25.{domain}&output=csv", timeout=30)
+    result = client.get(f"https://crt.sh/?q=%25.{domain}&output=csv", timeout=30, bypass_proxy=True)
     if not result.ok or not result.text.strip():
         return []
     names = set()
@@ -66,7 +68,8 @@ def query_crtsh(client: HttpClient, domain: str, max_retries: int = 4) -> list[s
 
 
 def scrape_shodan(client: HttpClient, domain: str) -> list[str]:
-    result = client.get(f"https://www.shodan.io/domain/{domain}", timeout=20)
+    # bypass_proxy: tercero, igual que crt.sh (ver query_crtsh).
+    result = client.get(f"https://www.shodan.io/domain/{domain}", timeout=20, bypass_proxy=True)
     if not result.ok or not result.text:
         return []
 
