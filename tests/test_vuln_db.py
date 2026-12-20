@@ -113,6 +113,56 @@ def test_real_php_entries_do_not_flag_patched_branches():
         assert vuln_db.check_technologies(host) == []
 
 
+def test_real_confluence_entries_flag_each_affected_branch():
+    # CVE-2022-26134: por debajo de cada fixed_in de rama (7.4.17, 7.13.7..7.18.1).
+    for version in ("7.3.0", "7.4.16", "7.13.6", "7.14.2", "7.15.1",
+                    "7.16.3", "7.17.3", "7.18.0"):
+        host = _host("Confluence", version)
+        matches = vuln_db.check_technologies(host)
+        assert len(matches) == 1 and matches[0].cve == "CVE-2022-26134", version
+
+
+def test_real_confluence_entries_do_not_flag_fixed_versions():
+    for version in ("7.4.17", "7.13.7", "7.14.3", "7.15.2",
+                    "7.16.4", "7.17.4", "7.18.1", "7.19.0"):
+        host = _host("Confluence", version)
+        assert vuln_db.check_technologies(host) == [], version
+
+
+def test_real_confluence_entry_has_a_documented_coverage_gap():
+    # Hueco conocido y documentado: las ramas 7.5.x-7.12.x no tienen un
+    # fixed_in propio en el aviso de Atlassian (quedaron fuera de soporte
+    # antes de 2022) — se deja sin cobertura en vez de forzar un match.
+    for version in ("7.5.0", "7.8.3", "7.12.5"):
+        host = _host("Confluence", version)
+        assert vuln_db.check_technologies(host) == [], version
+
+
+def test_real_jenkins_entries_flag_old_weekly_and_lts_branches():
+    # CVE-2024-23897: ramas claramente anteriores al parche, sean weekly
+    # (dos componentes) o LTS (tres componentes).
+    for version in ("2.222.1", "2.414.3", "2.420", "2.426.1", "2.426.2"):
+        host = _host("Jenkins", version)
+        matches = vuln_db.check_technologies(host)
+        assert len(matches) == 1 and matches[0].cve == "CVE-2024-23897", version
+
+
+def test_real_jenkins_entries_do_not_flag_patched_lts_branches():
+    # Bug real que esto evita: una LTS parcheada (2.426.3) es numéricamente
+    # MENOR que el fix de la rama weekly (2.442) — una única entrada
+    # "< 2.442" la habría marcado vulnerable por error.
+    for version in ("2.426.3", "2.426.5", "2.440.1", "2.452.1"):
+        host = _host("Jenkins", version)
+        assert vuln_db.check_technologies(host) == [], version
+
+
+def test_real_jenkins_entry_has_a_documented_coverage_gap():
+    # Hueco conocido: la rama weekly 2.427-2.441 (sin ser también una rama
+    # LTS) no tiene cobertura explícita, para no colisionar con 2.440.x LTS.
+    host = _host("Jenkins", "2.435")
+    assert vuln_db.check_technologies(host) == []
+
+
 # -------------------------------------------- letras de punto-release
 
 def test_parse_version_handles_openssl_style_letter_suffix():
@@ -129,3 +179,20 @@ def test_parse_version_returns_none_for_garbage():
 def test_clean_version_keeps_trailing_letter_when_directly_adjacent():
     assert vuln_db._clean_version("1.0.1g (stable)") == "1.0.1g"
     assert vuln_db._clean_version("2.4.49") == "2.4.49"
+
+
+# -------------------------------------------------------------- only_techs
+
+def test_only_techs_restricts_the_check_to_the_given_names():
+    host = HostResult(hostname="t.example")
+    host.technologies = {"Apache": "2.4.49", "jQuery": "3.4.0"}
+    # Ambas tienen una entrada real vulnerable en VULN_DB, pero solo se pide jQuery.
+    matches = vuln_db.check_technologies(host, only_techs={"jQuery"})
+    assert len(matches) == 1 and matches[0].technology == "jQuery"
+
+
+def test_only_techs_none_checks_everything_as_before():
+    host = HostResult(hostname="t.example")
+    host.technologies = {"jQuery": "3.4.0"}
+    assert len(vuln_db.check_technologies(host)) == 1
+    assert len(vuln_db.check_technologies(host, only_techs=None)) == 1

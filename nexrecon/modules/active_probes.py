@@ -45,6 +45,7 @@ from urllib.parse import urlparse
 
 from ..http_client import FetchResult, HttpClient
 from ..models import Confidence, Endpoint, Evidence, Finding, HostResult, Severity
+from . import oob_provider
 from .endpoint_discovery import endpoint_from_url
 
 MODULE_NAME = "active_probes"
@@ -105,10 +106,15 @@ def argparse_param(raw: str) -> Endpoint:
             "(usa 'https://target.com/search?q=', no solo '/search?q=' o 'search?q=')"
         )
     ep = endpoint_from_url(raw, source="manual")
-    if not ep.params:
+    # Válido con un parámetro de query O un ID puro al final de la ruta
+    # (`/orders/4`, estilo REST — ver `_path_id_segment`): antes solo lo
+    # primero, así que `--param` rechazaba justo el caso de un IDOR en la
+    # propia URL en vez de en un parámetro, encontrado probando un lab propio.
+    if not ep.params and not (ep.method == "GET" and _path_id_segment(raw)):
         raise argparse.ArgumentTypeError(
-            f"'{raw}' no tiene ningún parámetro de query (se esperaba algo como "
-            "'https://target.com/search?q=')"
+            f"'{raw}' no tiene ningún parámetro de query ni un ID al final de la ruta "
+            "(se esperaba algo como 'https://target.com/search?q=' o "
+            "'https://target.com/orders/4')"
         )
     return ep
 
@@ -127,14 +133,19 @@ def _effective_body_type(ep: Endpoint) -> str:
 
 
 def _evidence(client: HttpClient, ep: Endpoint, params: dict[str, str],
-              res: FetchResult) -> Evidence:
+              res: FetchResult, url: str | None = None) -> Evidence:
     """PoC reproducible: la petición exacta que disparó la señal + un
     fragmento de la respuesta. Nunca lleva el valor de la cookie, solo
     sus nombres (igual que el resto del reporte) — ver `Evidence.as_curl`.
+
+    `url`: por defecto `ep.url`, pero el IDOR de ID en la ruta manda la
+    petición de verdad a una URL vecina distinta (`/orders/5`, no
+    `/orders/4`) — el curl de PoC debe reflejar la petición real, no la
+    del `Endpoint` original.
     """
     snippet = res.text[:300].replace("\n", " ").strip() if res.text else ""
     return Evidence(
-        method=ep.method, url=ep.url, params=params, body_type=_effective_body_type(ep),
+        method=ep.method, url=url or ep.url, params=params, body_type=_effective_body_type(ep),
         response_status=res.status_code, response_snippet=snippet,
         cookie_names=client.auth.names if client.auth else [],
     )
@@ -332,6 +343,58 @@ def _probe_ssti(client: HttpClient, ep: Endpoint, name: str, value: str,
     return []
 
 
+def _path_id_segment(url: str) -> str | None:
+    """Último segmento de la ruta, si es un ID numérico puro (`/orders/4`,
+    `/users/17`) — igual que `_ID_PARAM_NAME` pero para IDOR estilo REST, con
+    el ID en la URL en vez de en la query string. Confirmado como hueco real
+    probando un lab propio: un `Endpoint` sin query (p. ej. descubierto por
+    `endpoint_discovery` como página de segundo nivel, o fijado a mano con
+    `--param`) con un ID en la ruta nunca se consideraba IDOR-able, porque
+    tanto `_probe_idor` como `probe_dual_session` solo miraban `ep.params`.
+    """
+    path = urlparse(url).path.rstrip("/")
+    last = path.rsplit("/", 1)[-1]
+    return last if last.isdigit() else None
+
+
+def _neighbor_path_url(url: str, new_id: str) -> str:
+    parsed = urlparse(url)
+    path = parsed.path.rstrip("/")
+    prefix = path.rsplit("/", 1)[0]
+    return parsed._replace(path=f"{prefix}/{new_id}").geturl()
+
+
+def _probe_path_idor(client: HttpClient, ep: Endpoint, path_id: str, baseline: FetchResult,
+                     authenticated: bool) -> list[Finding]:
+    value = int(path_id)
+    for neighbor in (value + 1, value - 1):
+        if neighbor < 0:
+            continue
+        neighbor_url = _neighbor_path_url(ep.url, str(neighbor))
+        res = client.request("GET", neighbor_url, timeout=PROBE_TIMEOUT)
+        if (not res.ok or res.status_code != 200 or baseline.status_code != 200
+                or res.text == baseline.text or _DENY_PATTERNS.search(res.text)):
+            continue
+        severity = Severity.HIGH if authenticated else Severity.MEDIUM
+        confidence = Confidence.FIRM if authenticated else Confidence.TENTATIVE
+        return [_finding(
+            f"Posible IDOR en el ID de la ruta ('{path_id}' -> '{neighbor}')", severity, ep,
+            "(id en la ruta)",
+            f"Cambiar el último segmento de la URL de {path_id} a {neighbor} "
+            f"({neighbor_url}) devolvió 200 con un cuerpo distinto al original y sin "
+            "señales de error/acceso denegado — podría ser un registro de otro usuario. "
+            "A diferencia de un ID en query string, este va directamente en la ruta "
+            "(estilo REST: /recurso/<id>). Verificar manualmente el contenido devuelto; "
+            "no se ha extraído ni guardado nada de esa respuesta."
+            + (" Sesión autenticada (--cookie): si el objeto pertenece a otra cuenta, "
+               "es un control de acceso roto confirmable de inmediato." if authenticated else
+               " Sin sesión activa: confirma primero si el recurso debería requerir login."),
+            confidence=confidence,
+            evidence=_evidence(client, ep, {}, res, url=neighbor_url),
+        )]
+    return []
+
+
 def _probe_idor(client: HttpClient, ep: Endpoint, baseline: FetchResult,
                 authenticated: bool) -> list[Finding]:
     findings = []
@@ -472,8 +535,12 @@ def _probe_lfi(client: HttpClient, ep: Endpoint, name: str, value: str,
 
 def probe_endpoint(client: HttpClient, ep: Endpoint, authenticated: bool) -> list[Finding]:
     testable = [(n, v) for n, v in ep.params.items() if n not in ep.hidden]
+    # IDOR estilo REST (`/orders/4`, ver `_path_id_segment`): solo tiene
+    # sentido en GET — un método con body no suele tener un "ID vecino" en
+    # la propia ruta de la misma forma.
+    path_id = _path_id_segment(ep.url) if ep.method == "GET" else None
     findings = _probe_ssrf_candidates(ep)  # no necesita baseline ni red
-    if not testable:
+    if not testable and not path_id:
         return findings
 
     baseline = _send(client, ep, ep.params)
@@ -482,7 +549,7 @@ def probe_endpoint(client: HttpClient, ep: Endpoint, authenticated: bool) -> lis
         # "se probó y no había nada" — aquí ni siquiera se pudo probar.
         findings.append(_finding(
             "No se pudo probar este endpoint", Severity.INFO, ep,
-            ", ".join(n for n, _ in testable),
+            ", ".join(n for n, _ in testable) or "(id en la ruta)",
             "La petición de referencia (sin payload) falló — revisa que la URL "
             "incluya esquema y host, que sea alcanzable, y que el método/parámetros "
             "sean correctos. No se puede descartar una vulnerabilidad sin haber "
@@ -504,16 +571,23 @@ def probe_endpoint(client: HttpClient, ep: Endpoint, authenticated: bool) -> lis
         findings += _probe_ssti(client, ep, name, value, baseline)
         findings += _probe_open_redirect(client, ep, name, value, baseline)
         findings += _probe_lfi(client, ep, name, value, baseline)
-    findings += _probe_idor(client, ep, baseline, authenticated)
+    if testable:
+        findings += _probe_idor(client, ep, baseline, authenticated)
+    if path_id:
+        findings += _probe_path_idor(client, ep, path_id, baseline, authenticated)
     return findings
 
 
 def run(client: HttpClient, host: HostResult, manual: Endpoint | None = None) -> list[Finding]:
     """Punto de entrada. Sin `manual`, prueba `host.endpoints` con al menos
-    un parámetro (hasta `MAX_ENDPOINTS`); con `manual` (de `--param`), es el
-    ÚNICO objetivo — así se apunta a un campo concreto.
+    un parámetro O con un ID en la propia ruta (hasta `MAX_ENDPOINTS`); con
+    `manual` (de `--param`), es el ÚNICO objetivo — así se apunta a un campo
+    concreto (o a una URL con ID en la ruta, ver `argparse_param`).
     """
-    targets = [manual] if manual else [e for e in host.endpoints if e.params][:MAX_ENDPOINTS]
+    targets = [manual] if manual else [
+        e for e in host.endpoints
+        if e.params or (e.method == "GET" and _path_id_segment(e.url))
+    ][:MAX_ENDPOINTS]
 
     authenticated = client.auth is not None
     findings: list[Finding] = []
@@ -525,33 +599,45 @@ def run(client: HttpClient, host: HostResult, manual: Endpoint | None = None) ->
 # --------------------------------------------- IDOR de doble sesión (--cookie2)
 
 def probe_dual_session(client_a: HttpClient, client_b: HttpClient,
-                       host: HostResult) -> list[Finding]:
+                       host: HostResult, manual: Endpoint | None = None) -> list[Finding]:
     """La prueba estándar de control de acceso roto: repetir la MISMA
     petición (mismo ID, sin adivinar un vecino) con una segunda sesión
     autenticada real. Si B ve lo mismo que A, está confirmado — no es una
     suposición basada en "la respuesta cambió al tocar el ID vecino"
     (`_probe_idor`), es dos identidades reales comparadas directamente.
+
+    `manual` (de `--param`): bug real encontrado probando el lab del
+    usuario — sin esto, `--param ".../orders/4" --cookie2 ...` no hacía
+    NADA, porque esta función solo miraba `host.endpoints`, nunca el
+    endpoint manual (afecta igual a un `--param` con query string, no
+    solo al de ID en la ruta de esta misma ronda). Mismo patrón que `run()`.
     """
+    def compare(res_a: FetchResult | None, res_b: FetchResult | None) -> tuple[Confidence, str] | None:
+        if not res_a or res_a.status_code != 200:
+            return None
+        if not res_b or res_b.status_code != 200 or _DENY_PATTERNS.search(res_b.text):
+            return None
+        if res_a.text == res_b.text:
+            return Confidence.CERTAIN, "IDÉNTICO"
+        if _similar_length(res_a.text, res_b.text, tolerance=0.02):
+            return Confidence.FIRM, "prácticamente idéntico"
+        return None
+
     findings: list[Finding] = []
-    targets = [e for e in host.endpoints if e.params][:MAX_ENDPOINTS]
+    targets = [manual] if manual else [
+        e for e in host.endpoints
+        if e.params or (e.method == "GET" and _path_id_segment(e.url))
+    ][:MAX_ENDPOINTS]
     for ep in targets:
         for name, value in ep.params.items():
             if name in ep.hidden or not value.isdigit() or not _ID_PARAM_NAME.search(name):
                 continue
             res_a = _send(client_a, ep, ep.params)
-            if not res_a or res_a.status_code != 200:
-                continue
             res_b = _send(client_b, ep, ep.params)
-            if not res_b or res_b.status_code != 200 or _DENY_PATTERNS.search(res_b.text):
+            result = compare(res_a, res_b)
+            if result is None:
                 continue
-
-            if res_a.text == res_b.text:
-                confidence, match_note = Confidence.CERTAIN, "IDÉNTICO"
-            elif _similar_length(res_a.text, res_b.text, tolerance=0.02):
-                confidence, match_note = Confidence.FIRM, "prácticamente idéntico"
-            else:
-                continue
-
+            confidence, match_note = result
             findings.append(_finding(
                 f"IDOR confirmado (doble sesión) en parámetro '{name}'", Severity.HIGH, ep, name,
                 f"La sesión B (--cookie2) obtuvo un contenido {match_note} al de la sesión A "
@@ -562,6 +648,27 @@ def probe_dual_session(client_a: HttpClient, client_b: HttpClient,
                 confidence=confidence,
                 evidence=_evidence(client_b, ep, ep.params, res_b),
             ))
+
+        path_id = _path_id_segment(ep.url) if ep.method == "GET" else None
+        if path_id is None:
+            continue
+        res_a = client_a.request("GET", ep.url, timeout=PROBE_TIMEOUT)
+        res_b = client_b.request("GET", ep.url, timeout=PROBE_TIMEOUT)
+        result = compare(res_a, res_b)
+        if result is None:
+            continue
+        confidence, match_note = result
+        findings.append(_finding(
+            "IDOR confirmado (doble sesión) en el ID de la ruta", Severity.HIGH, ep,
+            "(id en la ruta)",
+            f"La sesión B (--cookie2) obtuvo un contenido {match_note} al de la sesión A "
+            f"(--cookie) pidiendo la MISMA URL ({ep.url}, id={path_id} en la propia ruta), "
+            "sin señal de error/acceso denegado — control de acceso roto confirmado con dos "
+            "identidades reales. Verificar manualmente el contenido devuelto; no se ha "
+            "extraído ni guardado nada.",
+            confidence=confidence,
+            evidence=_evidence(client_b, ep, {}, res_b),
+        ))
     return findings
 
 
@@ -570,11 +677,14 @@ def probe_dual_session(client_a: HttpClient, client_b: HttpClient,
 def _oob_marker(oob_domain: str) -> str:
     """Subdominio único por intento — permite correlacionar exactamente qué
     payload/endpoint disparó cada interacción vista en el receptor OOB del
-    usuario (interactsh/requestrepo/Burp Collaborator). Nexrecon NUNCA
-    consulta ningún receptor por su cuenta: no hay integración con ningún
-    proveedor concreto, así que no hay nada que "confirmar" automáticamente
-    aquí — cada hallazgo de esta sección es INFO ("esto se envió"), nunca un
-    hallazgo confirmado, y el usuario revisa su propio panel.
+    usuario (interactsh/requestrepo/Burp Collaborator). Con `--oob-domain`
+    a secas, Nexrecon nunca consulta ningún receptor por su cuenta: cada
+    hallazgo de esta sección queda en INFO/TENTATIVE ("esto se envió") y
+    el usuario revisa su propio panel. Con `--oob-server` (ver
+    `oob_provider.py`), SÍ hay confirmación real: `extract_oob_markers`/
+    `apply_oob_confirmations` suben a HIGH/CERTAIN los que de verdad
+    recibieron una interacción — esta función no cambia entre ambos
+    casos, el marcador es el mismo.
     """
     return f"{uuid.uuid4().hex[:12]}.{oob_domain}"
 
@@ -652,3 +762,53 @@ def run_oob(client: HttpClient, host: HostResult, oob_domain: str,
             findings.append(_probe_sqli_oob(client, ep, name, value, oob_domain))
             findings.append(_probe_blind_xss_oob(client, ep, name, value, oob_domain))
     return findings
+
+
+# --------------------------- confirmación real vía servidor OOB (--oob-server)
+
+_OOB_MARKER_ID_LEN = 12  # ver _oob_marker: uuid.uuid4().hex[:12]
+
+
+def extract_oob_markers(findings: list[Finding], oob_domain: str) -> dict[str, Finding]:
+    """Recupera, de cada `Finding` de `run_oob`, el marcador único que ya
+    lleva incrustado en su `detail` entre comillas simples (cada sonda lo
+    escribe ahí para que el usuario lo busque a mano) — evita tener que
+    enhebrar el marcador por separado en cada función de sonda, ya se
+    escribe una vez en el propio texto. Clave del dict: el UUID corto del
+    marcador (antes del primer punto), suficiente para no colisionar
+    dentro de un mismo escaneo.
+    """
+    pattern = re.compile(
+        r"'([0-9a-f]{" + str(_OOB_MARKER_ID_LEN) + r"})\." + re.escape(oob_domain) + r"'"
+    )
+    registry: dict[str, Finding] = {}
+    for finding in findings:
+        match = pattern.search(finding.detail)
+        if match:
+            registry[match.group(1)] = finding
+    return registry
+
+
+def apply_oob_confirmations(marker_registry: dict[str, Finding], interactions: list[dict]) -> int:
+    """Sube de INFO/TENTATIVE a HIGH/CERTAIN cada `Finding` cuyo marcador
+    recibió una interacción real (HTTP o DNS) en el servidor OOB — la
+    única forma honesta de llamar "confirmado" a un hallazgo de `run_oob`.
+    Muta los `Finding` en sitio (no es un dataclass congelado) para que el
+    cambio se refleje en `host.findings` sin tener que reconstruir nada.
+    Devuelve cuántos se confirmaron.
+    """
+    confirmed = 0
+    for marker_id, finding in marker_registry.items():
+        hits = oob_provider.interactions_mention(marker_id, interactions)
+        if not hits:
+            continue
+        kinds = sorted({str(h.get("type", "?")) for h in hits})
+        finding.severity = Severity.HIGH
+        finding.confidence = Confidence.CERTAIN
+        finding.title = f"[CONFIRMADO vía OOB] {finding.title}"
+        finding.detail += (
+            f" Interacción real recibida en el servidor OOB (tipo: {', '.join(kinds)}) "
+            "— confirmado, ya no es una heurística sin verificar."
+        )
+        confirmed += 1
+    return confirmed

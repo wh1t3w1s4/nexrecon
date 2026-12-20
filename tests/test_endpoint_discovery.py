@@ -1,7 +1,7 @@
 import json
 
 from nexrecon.http_client import FetchResult
-from nexrecon.models import HostResult
+from nexrecon.models import DirectoryHit, HostResult
 from nexrecon.modules import endpoint_discovery as ed
 
 BASE = "https://t.example"
@@ -301,3 +301,306 @@ def test_discover_feeds_sitemap_pages_into_page_scan():
     host = HostResult(hostname="t.example")
     ed.discover(client, host, BASE)
     assert any(ep.url == BASE + "/hidden-form" for ep in host.endpoints)
+
+
+# -------------------------- detección de librerías JS por banner (ítem 16)
+
+JQUERY_BANNER = "/*! jQuery v3.6.0 | (c) OpenJS Foundation and other contributors | jquery.org/license */\n!function(){}();"
+BOOTSTRAP_BANNER = "/*!\n  * Bootstrap v5.1.3 (https://getbootstrap.com/)\n  * Copyright 2011-2021\n  */\n!function(){}();"
+VUE2_BANNER = "/*!\n * Vue.js v2.6.14\n * (c) 2014-2021 Evan You\n * Released under the MIT License.\n */\n!function(){}();"
+HANDLEBARS_BANNER = "/**!\n\n @license\n handlebars v4.7.7\n\nCopyright (C) 2011-2019\n*/\n!function(){}();"
+DOMPURIFY_BANNER = "/*! @license DOMPurify 2.3.3 | (c) Cure53 | github.com/cure53/DOMPurify */\n!function(){}();"
+ANGULARJS_BANNER = "/*\n AngularJS v1.8.3\n (c) 2010-2020 Google LLC. http://angularjs.org\n License: MIT\n*/\n!function(){}();"
+
+
+def test_detect_jquery_version_from_real_banner():
+    assert ed.detect_js_library_banner(JQUERY_BANNER) == {"jQuery": "3.6.0"}
+
+
+def test_detect_bootstrap_version_from_real_banner():
+    assert ed.detect_js_library_banner(BOOTSTRAP_BANNER) == {"Bootstrap": "5.1.3"}
+
+
+def test_detect_vue2_version_from_real_banner():
+    assert ed.detect_js_library_banner(VUE2_BANNER) == {"Vue": "2.6.14"}
+
+
+def test_detect_handlebars_version_from_real_banner():
+    assert ed.detect_js_library_banner(HANDLEBARS_BANNER) == {"Handlebars": "4.7.7"}
+
+
+def test_detect_dompurify_version_from_real_banner():
+    assert ed.detect_js_library_banner(DOMPURIFY_BANNER) == {"DOMPurify": "2.3.3"}
+
+
+def test_detect_angularjs_version_from_real_banner():
+    assert ed.detect_js_library_banner(ANGULARJS_BANNER) == {"AngularJS": "1.8.3"}
+
+
+def test_detect_multiple_libraries_in_the_same_bundle():
+    combined = JQUERY_BANNER + "\n" + BOOTSTRAP_BANNER
+    assert ed.detect_js_library_banner(combined) == {"jQuery": "3.6.0", "Bootstrap": "5.1.3"}
+
+
+def test_detect_no_match_on_plain_js():
+    assert ed.detect_js_library_banner("function foo() { return 1; }") == {}
+
+
+def test_detect_vue3_global_bundle_has_no_banner_and_is_not_matched():
+    # Documentado a propósito: Vue 3 no conserva ningún comentario en su
+    # bundle global — este patrón solo cubre Vue 2.x.
+    vue3_like = "var Vue=function(e){\"use strict\";function t(e,t){}}();"
+    assert ed.detect_js_library_banner(vue3_like) == {}
+
+
+def test_discover_merges_js_banner_version_into_host_technologies():
+    client = FakeClient({
+        BASE: HTML,
+        BASE + "/static/app.js": JQUERY_BANNER,
+    })
+    host = HostResult(hostname="t.example")
+    ed.discover(client, host, BASE)
+    assert host.technologies["jQuery"] == "3.6.0"
+
+
+def test_discover_never_overwrites_a_version_whatweb_already_set():
+    client = FakeClient({
+        BASE: HTML,
+        BASE + "/static/app.js": JQUERY_BANNER,  # banner dice 3.6.0
+    })
+    host = HostResult(hostname="t.example")
+    host.technologies["jQuery"] = "1.9.0"  # whatweb ya detectó otra versión
+    ed.discover(client, host, BASE)
+    assert host.technologies["jQuery"] == "1.9.0"  # no se pisa
+
+
+# ------------------------------------- extract_plain_links / rastreo de 2º nivel
+
+def test_extract_plain_links_finds_navigation_links_without_query_string():
+    links = ed.extract_plain_links(HTML, BASE + "/", BASE)
+    assert links == [BASE + "/plain"]
+
+
+def test_extract_plain_links_excludes_query_string_links():
+    html = f'<a href="{BASE}/item?id=5">i</a>'
+    assert ed.extract_plain_links(html, BASE + "/", BASE) == []
+
+
+def test_extract_plain_links_excludes_other_hosts():
+    html = '<a href="https://other.com/page">ext</a>'
+    assert ed.extract_plain_links(html, BASE + "/", BASE) == []
+
+
+def test_extract_plain_links_excludes_static_assets():
+    html = f'<a href="{BASE}/logo.png">logo</a>'
+    assert ed.extract_plain_links(html, BASE + "/", BASE) == []
+
+
+def test_extract_plain_links_strips_fragment():
+    html = f'<a href="{BASE}/page#section">s</a>'
+    assert ed.extract_plain_links(html, BASE + "/", BASE) == [BASE + "/page"]
+
+
+def test_extract_plain_links_dedups_repeated_hrefs():
+    html = f'<a href="{BASE}/page">a</a> <a href="{BASE}/page">b</a>'
+    assert ed.extract_plain_links(html, BASE + "/", BASE) == [BASE + "/page", BASE + "/page"]
+
+
+def test_discover_follows_a_plain_navigation_link_to_find_its_js(monkeypatch):
+    # Reproduce el lab real: la raíz solo tiene un enlace simple "Mi cuenta"
+    # (sin query string, nunca se habría registrado como Endpoint ni
+    # rastreado) que lleva a una página con el JS que llama a la API real.
+    monkeypatch.setattr(ed, "MAX_SECOND_LEVEL_PAGES", 10)
+    root_html = f'<html><body><a href="{BASE}/my-account">Mi cuenta</a></body></html>'
+    account_html = f'<html><script src="{BASE}/static/account.js"></script></html>'
+    account_js = "fetch('/accountDetails', {credentials: 'include'});"
+
+    client = FakeClient({
+        BASE: root_html,
+        BASE + "/my-account": account_html,
+        BASE + "/static/account.js": account_js,
+    })
+    host = HostResult(hostname="t.example")
+    ed.discover(client, host, BASE)
+
+    assert any(ep.url == BASE + "/accountDetails" for ep in host.endpoints)
+    assert BASE + "/my-account" in client.requested
+    assert BASE + "/static/account.js" in client.requested
+
+
+def test_discover_does_not_revisit_a_plain_link_back_to_an_already_visited_page():
+    # El enlace de vuelta a la raíz no debe generar una segunda petición.
+    root_html = f'<html><body><a href="{BASE}/">inicio</a></body></html>'
+    client = FakeClient({BASE: root_html})
+    host = HostResult(hostname="t.example")
+    ed.discover(client, host, BASE)
+    assert client.requested.count(BASE) == 1
+
+
+def test_discover_caps_the_number_of_second_level_pages(monkeypatch):
+    monkeypatch.setattr(ed, "MAX_SECOND_LEVEL_PAGES", 2)
+    links = "".join(f'<a href="{BASE}/page{i}">p{i}</a>' for i in range(5))
+    root_html = f"<html><body>{links}</body></html>"
+    routes = {BASE: root_html}
+    for i in range(5):
+        routes[f"{BASE}/page{i}"] = "<html>contenido</html>"
+    client = FakeClient(routes)
+    host = HostResult(hostname="t.example")
+    ed.discover(client, host, BASE)
+    second_level_requested = sum(1 for i in range(5) if f"{BASE}/page{i}" in client.requested)
+    assert second_level_requested == 2
+
+
+# -------------------- registro de la propia página como Endpoint sin params
+# Hueco real confirmado probando un lab propio: una página sin query string
+# (la raíz, o un enlace de nav como "Mi perfil") se visitaba por su
+# CONTENIDO (formularios/JS) pero nunca se registraba ELLA MISMA como
+# `Endpoint` — así que ni `param_discovery` (parámetros ocultos) ni un IDOR
+# con ID en la propia ruta tenían nada que sondear, aunque la página se
+# hubiera rastreado perfectamente.
+
+def test_discover_registers_the_root_page_itself_as_a_get_endpoint():
+    client = FakeClient({BASE: "<html><body>sin enlaces ni forms</body></html>"})
+    host = HostResult(hostname="t.example")
+    ed.discover(client, host, BASE)
+    assert any(e.url == BASE + "/" and e.method == "GET" and e.params == {} and e.source == "page"
+               for e in host.endpoints) or any(
+        e.url == BASE and e.method == "GET" and e.params == {} and e.source == "page"
+        for e in host.endpoints
+    )
+
+
+def test_discover_registers_a_plain_nav_link_page_as_a_get_endpoint():
+    root_html = f'<html><body><a href="{BASE}/profile">Mi perfil</a></body></html>'
+    client = FakeClient({BASE: root_html, BASE + "/profile": "<html>perfil, sin query visible</html>"})
+    host = HostResult(hostname="t.example")
+    ed.discover(client, host, BASE)
+    assert any(
+        e.url == BASE + "/profile" and e.method == "GET" and e.params == {} and e.source == "page"
+        for e in host.endpoints
+    )
+
+
+def test_discover_does_not_register_a_static_second_level_page_as_endpoint():
+    root_html = f'<html><body><a href="{BASE}/report.pdf">PDF</a></body></html>'
+    client = FakeClient({BASE: root_html, BASE + "/report.pdf": "<html>no debería ni visitarse</html>"})
+    host = HostResult(hostname="t.example")
+    ed.discover(client, host, BASE)
+    assert not any(e.url == BASE + "/report.pdf" for e in host.endpoints)
+
+
+def test_discover_registers_a_page_found_first_via_fuzzing_and_also_linked_from_nav():
+    # Bug real encontrado probando el lab del usuario: si "/profile" llega
+    # PRIMERO como hit de fuzzing (host.directories_clean, visitado en la
+    # primera pasada sin registrarse) y DESPUÉS como este mismo enlace de
+    # nav, el "ya visitado" de `crawl()` descartaba la segunda vuelta sin
+    # haberla registrado nunca en la primera.
+    root_html = f'<html><body><a href="{BASE}/profile">Mi perfil</a></body></html>'
+    client = FakeClient({BASE: root_html, BASE + "/profile": "<html>perfil, sin query visible</html>"})
+    host = HostResult(hostname="t.example")
+    host.directories_clean = [DirectoryHit(url=BASE + "/profile", status=200, words=8, lines=1)]
+    ed.discover(client, host, BASE)
+    assert any(
+        e.url == BASE + "/profile" and e.method == "GET" and e.params == {} and e.source == "page"
+        for e in host.endpoints
+    )
+    assert client.requested.count(BASE + "/profile") == 1  # una sola petición, no dos
+
+
+def test_discover_page_endpoint_registration_never_overwrites_a_richer_one():
+    # Si el mismo GET sin params ya llegó por otra vía (p. ej. JS con fetch
+    # sin query), la versión "page" no debe pisarla — `add()` ya dedup por
+    # `ep.key`, esto solo confirma que sigue siendo cierto para esta fuente.
+    root_html = (
+        f'<html><body><a href="{BASE}/api/profile">perfil</a>'
+        f'<script>fetch("/api/profile")</script></body></html>'
+    )
+    client = FakeClient({BASE: root_html, BASE + "/api/profile": "<html>perfil</html>"})
+    host = HostResult(hostname="t.example")
+    ed.discover(client, host, BASE)
+    matching = [e for e in host.endpoints if e.url == BASE + "/api/profile"]
+    assert len(matching) == 1
+    assert matching[0].source == "js"  # la fuente más informativa (JS) gana, llegó primero
+
+
+# --------------------------- enlaces CON query como 2º nivel / JS inline
+
+def test_extract_query_links_returns_full_url_one_per_shape():
+    html = (
+        f'<a href="{BASE}/product?productId=1">a</a>'
+        f'<a href="{BASE}/product?productId=2">b</a>'
+        f'<a href="{BASE}/my-account?id=wiener#top">c</a>'
+        f'<a href="{BASE}/plain">d</a>'
+        '<a href="https://other.com/x?a=1">ext</a>'
+        f'<a href="{BASE}/file.pdf?v=1">pdf</a>'
+    )
+    links = ed.extract_query_links(html, BASE + "/", BASE)
+    assert links == [BASE + "/product?productId=1", BASE + "/my-account?id=wiener"]
+
+
+def test_parse_html_still_records_query_links_as_endpoints_and_not_plain_ones():
+    # Comportamiento previo intacto: el nuevo rastreo no cambia qué se registra.
+    html = f'<a href="{BASE}/my-account?id=wiener">c</a><a href="{BASE}/plain">p</a>'
+    eps, _ = ed.parse_html(html, BASE + "/")
+    assert [(e.url, e.source) for e in eps] == [(BASE + "/my-account", "link")]
+
+
+def test_discover_follows_a_query_string_nav_link_to_find_its_inline_js():
+    # Variante del lab real: "Mi cuenta" lleva el id del usuario en el enlace
+    # y la llamada AJAX está escrita inline en la propia página.
+    root_html = f'<html><body><a href="{BASE}/my-account?id=wiener">Mi cuenta</a></body></html>'
+    account_html = (
+        "<html><body><p>API key: <span id='apikey'></span></p><script>\n"
+        "fetch('/accountDetails', {credentials: 'include'})\n"
+        "  .then(r => r.json()).then(j => apikey.innerText = j.apikey);\n"
+        "</script></body></html>"
+    )
+    client = FakeClient({BASE: root_html, BASE + "/my-account?id=wiener": account_html})
+    host = HostResult(hostname="t.example")
+    ed.discover(client, host, BASE)
+
+    assert BASE + "/my-account?id=wiener" in client.requested
+    eps = {(e.url, e.source) for e in host.endpoints}
+    assert (BASE + "/accountDetails", "js") in eps
+    assert (BASE + "/my-account", "link") in eps   # el Endpoint de siempre sigue ahí
+
+
+def test_discover_visits_only_one_page_per_query_link_shape():
+    links = "".join(f'<a href="{BASE}/product?productId={i}">p{i}</a>' for i in range(8))
+    routes = {BASE: f"<html><body>{links}</body></html>"}
+    for i in range(8):
+        routes[f"{BASE}/product?productId={i}"] = "<html>producto</html>"
+    client = FakeClient(routes)
+    ed.discover(client, HostResult(hostname="t.example"), BASE)
+    assert sum(1 for u in client.requested if "/product?" in u) == 1
+
+
+def test_discover_caps_the_number_of_query_link_pages(monkeypatch):
+    monkeypatch.setattr(ed, "MAX_SECOND_LEVEL_QUERY_PAGES", 2)
+    links = "".join(f'<a href="{BASE}/page{i}?x=1">p{i}</a>' for i in range(5))
+    routes = {BASE: f"<html><body>{links}</body></html>"}
+    for i in range(5):
+        routes[f"{BASE}/page{i}?x=1"] = "<html>contenido</html>"
+    client = FakeClient(routes)
+    ed.discover(client, HostResult(hostname="t.example"), BASE)
+    assert sum(1 for i in range(5) if f"{BASE}/page{i}?x=1" in client.requested) == 2
+
+
+def test_extract_inline_scripts_skips_external_and_data_blocks():
+    html = (
+        '<script src="/static/app.js"></script>'
+        '<script type="application/ld+json">{"url": "/api/ld"}</script>'
+        "<script>fetch('/api/inline')</script>"
+        "<script type=\"module\">fetch('/api/module')</script>"
+    )
+    blocks = ed.extract_inline_scripts(html)
+    assert len(blocks) == 2
+    assert "/api/inline" in blocks[0] and "/api/module" in blocks[1]
+
+
+def test_discover_extracts_endpoints_from_inline_js_of_root_page():
+    root_html = "<html><script>fetch('/api/me', {credentials: 'include'})</script></html>"
+    client = FakeClient({BASE: root_html})
+    host = HostResult(hostname="t.example")
+    ed.discover(client, host, BASE)
+    assert any(e.url == BASE + "/api/me" and e.source == "js" for e in host.endpoints)

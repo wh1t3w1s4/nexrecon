@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from nexrecon.http_client import FetchResult
-from nexrecon.models import HostResult
+from nexrecon.models import HostResult, Severity
 from nexrecon.modules import api_discovery
 
 BASE = "https://t.example"
@@ -66,7 +66,7 @@ def test_discover_merges_clean_hits_and_creates_api_endpoints(monkeypatch):
     ]
     captured = {}
 
-    def fake_run_ffuf(base_url, wordlist=None, max_seconds=None, cookie_header=None, threads=None, proxy=None, rate_limit=None):
+    def fake_run_ffuf(base_url, wordlist=None, max_seconds=None, cookie_header=None, threads=None, proxy=None, rate_limit=None, scope_rules=None):
         captured["base_url"] = base_url
         captured["wordlist"] = wordlist
         return _fake_ffuf_result(results)
@@ -349,3 +349,179 @@ def test_no_api_fuzz_still_runs_openapi_and_graphql(monkeypatch):
     host = HostResult(hostname="t.example")
     findings = api_discovery.discover(client, host, BASE, fuzz_enabled=False)
     assert any("OpenAPI" in f.title for f in findings)
+
+
+# ---------------------------------------------------- security.txt (ítem 20)
+
+class _PathTextClient(FakeClient):
+    """Como `FakeClient`, pero `get()` sirve texto distinto por ruta exacta
+    en vez de solo status codes — lo necesitan security.txt/assetlinks, que
+    prueban varias rutas con contenido real cada una.
+    """
+    def __init__(self, texts: dict[str, str]):
+        super().__init__({})
+        self._texts = texts
+
+    def get(self, url, **_):
+        if url in self._texts:
+            return FetchResult(ok=True, status_code=200, text=self._texts[url])
+        return FetchResult(ok=True, status_code=404, text="")
+
+
+_REAL_SECURITY_TXT = """# Nuestra política de divulgación
+Contact: mailto:security@t.example
+Contact: https://t.example/security/report
+Expires: 2099-12-31T23:59:59.000Z
+Policy: https://t.example/security/policy
+Acknowledgments: https://t.example/security/hall-of-fame
+"""
+
+
+def test_discover_security_txt_wellknown_path_parses_fields():
+    client = _PathTextClient({f"{BASE}/.well-known/security.txt": _REAL_SECURITY_TXT})
+    host = HostResult(hostname="t.example")
+    findings = api_discovery.discover_security_txt(client, host, BASE)
+    hit = [f for f in findings if "security.txt publicado" in f.title]
+    assert len(hit) == 1
+    assert "security@t.example" in hit[0].detail
+    assert "policy" in hit[0].detail.lower()
+
+
+def test_discover_security_txt_falls_back_to_legacy_root_path():
+    client = _PathTextClient({f"{BASE}/security.txt": _REAL_SECURITY_TXT})
+    host = HostResult(hostname="t.example")
+    findings = api_discovery.discover_security_txt(client, host, BASE)
+    assert any("security.txt publicado: /security.txt" in f.title for f in findings)
+
+
+def test_discover_security_txt_requires_contact_field():
+    # Un 200 "no encontrado" genérico sin pinta de security.txt real no debe colarse.
+    client = _PathTextClient({f"{BASE}/.well-known/security.txt": "<html>404</html>"})
+    host = HostResult(hostname="t.example")
+    assert api_discovery.discover_security_txt(client, host, BASE) == []
+
+
+def test_discover_security_txt_flags_expired():
+    expired = "Contact: mailto:security@t.example\nExpires: 2000-01-01T00:00:00.000Z\n"
+    client = _PathTextClient({f"{BASE}/.well-known/security.txt": expired})
+    host = HostResult(hostname="t.example")
+    findings = api_discovery.discover_security_txt(client, host, BASE)
+    assert any("caducado" in f.title for f in findings)
+    assert any(f.severity == Severity.LOW for f in findings if "caducado" in f.title)
+
+
+def test_discover_security_txt_not_expired_no_extra_finding():
+    client = _PathTextClient({f"{BASE}/.well-known/security.txt": _REAL_SECURITY_TXT})
+    host = HostResult(hostname="t.example")
+    findings = api_discovery.discover_security_txt(client, host, BASE)
+    assert not any("caducado" in f.title for f in findings)
+
+
+def test_discover_security_txt_malformed_expiry_does_not_crash():
+    text = "Contact: mailto:security@t.example\nExpires: no-es-una-fecha\n"
+    client = _PathTextClient({f"{BASE}/.well-known/security.txt": text})
+    host = HostResult(hostname="t.example")
+    findings = api_discovery.discover_security_txt(client, host, BASE)
+    assert any("security.txt publicado" in f.title for f in findings)
+
+
+def test_discover_security_txt_nothing_found_returns_empty():
+    client = _PathTextClient({})
+    host = HostResult(hostname="t.example")
+    assert api_discovery.discover_security_txt(client, host, BASE) == []
+
+
+# ------------------------------------- assetlinks/apple-app-site-association
+
+_REAL_ASSETLINKS = _json.dumps([{
+    "relation": ["delegate_permission/common.handle_all_urls"],
+    "target": {"namespace": "android_app", "package_name": "com.example.app",
+               "sha256_cert_fingerprints": ["AA:BB:CC"]},
+}])
+
+_AASA_SCOPED = _json.dumps({
+    "applinks": {"apps": [], "details": [
+        {"appID": "TEAMID.com.example.app", "paths": ["/products/*", "/offers/*"]},
+    ]},
+})
+
+_AASA_WILDCARD = _json.dumps({
+    "applinks": {"apps": [], "details": [
+        {"appID": "TEAMID.com.example.app", "paths": ["*"]},
+    ]},
+})
+
+_AASA_LEGACY_APPIDS = _json.dumps({
+    "applinks": {"apps": [], "details": [
+        {"appIDs": ["TEAMID.com.example.legacy"], "paths": ["/legacy/*"]},
+    ]},
+})
+
+
+def test_discover_app_associations_assetlinks_extracts_package_name():
+    client = _PathTextClient({f"{BASE}/.well-known/assetlinks.json": _REAL_ASSETLINKS})
+    host = HostResult(hostname="t.example")
+    findings = api_discovery.discover_app_associations(client, host, BASE)
+    hit = [f for f in findings if "assetlinks.json publicado" in f.title]
+    assert len(hit) == 1
+    assert "com.example.app" in hit[0].detail
+
+
+def test_discover_app_associations_aasa_wellknown_path_extracts_app_id():
+    client = _PathTextClient({f"{BASE}/.well-known/apple-app-site-association": _AASA_SCOPED})
+    host = HostResult(hostname="t.example")
+    findings = api_discovery.discover_app_associations(client, host, BASE)
+    hit = [f for f in findings if "apple-app-site-association publicado" in f.title]
+    assert len(hit) == 1
+    assert "TEAMID.com.example.app" in hit[0].detail
+    assert not any("cualquier ruta" in f.title for f in findings)
+
+
+def test_discover_app_associations_aasa_legacy_root_path():
+    client = _PathTextClient({f"{BASE}/apple-app-site-association": _AASA_SCOPED})
+    host = HostResult(hostname="t.example")
+    findings = api_discovery.discover_app_associations(client, host, BASE)
+    assert any("apple-app-site-association publicado" in f.title for f in findings)
+
+
+def test_discover_app_associations_aasa_legacy_appIDs_field():
+    client = _PathTextClient({f"{BASE}/.well-known/apple-app-site-association": _AASA_LEGACY_APPIDS})
+    host = HostResult(hostname="t.example")
+    findings = api_discovery.discover_app_associations(client, host, BASE)
+    hit = [f for f in findings if "apple-app-site-association publicado" in f.title]
+    assert "TEAMID.com.example.legacy" in hit[0].detail
+
+
+def test_discover_app_associations_flags_wildcard_paths():
+    client = _PathTextClient({f"{BASE}/.well-known/apple-app-site-association": _AASA_WILDCARD})
+    host = HostResult(hostname="t.example")
+    findings = api_discovery.discover_app_associations(client, host, BASE)
+    wildcard_hits = [f for f in findings if "cualquier ruta" in f.title]
+    assert len(wildcard_hits) == 1
+    assert wildcard_hits[0].severity == Severity.LOW
+
+
+def test_discover_app_associations_both_sources_together():
+    client = _PathTextClient({
+        f"{BASE}/.well-known/assetlinks.json": _REAL_ASSETLINKS,
+        f"{BASE}/.well-known/apple-app-site-association": _AASA_SCOPED,
+    })
+    host = HostResult(hostname="t.example")
+    findings = api_discovery.discover_app_associations(client, host, BASE)
+    assert any("assetlinks.json publicado" in f.title for f in findings)
+    assert any("apple-app-site-association publicado" in f.title for f in findings)
+
+
+def test_discover_app_associations_malformed_json_does_not_crash():
+    client = _PathTextClient({
+        f"{BASE}/.well-known/assetlinks.json": "{not valid json",
+        f"{BASE}/.well-known/apple-app-site-association": "{not valid json",
+    })
+    host = HostResult(hostname="t.example")
+    assert api_discovery.discover_app_associations(client, host, BASE) == []
+
+
+def test_discover_app_associations_nothing_found_returns_empty():
+    client = _PathTextClient({})
+    host = HostResult(hostname="t.example")
+    assert api_discovery.discover_app_associations(client, host, BASE) == []

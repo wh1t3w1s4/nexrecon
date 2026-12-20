@@ -1,6 +1,6 @@
-"""Descubrimiento de superficie de API.
+"""Descubrimiento de superficie de API y metadatos ".well-known".
 
-Cuatro fuentes independientes, todas aditivas:
+Seis fuentes independientes, todas aditivas:
 
 1. **OpenAPI/Swagger** (`discover_openapi`): si la app publica su propia
    especificación, es la mejor fuente posible — documenta TODA la
@@ -10,7 +10,14 @@ Cuatro fuentes independientes, todas aditivas:
 3. **Metadatos OAuth/OIDC** (`discover_oauth_metadata`): openid-configuration
    / oauth-authorization-server (RFC 8414) — documentos que anuncian los
    endpoints del flujo OAuth (token, introspección, registro de clientes...).
-4. **Fuzzing** (el resto de este módulo, ya existía): gate barato
+4. **security.txt** (`discover_security_txt`, RFC 9116): contacto/política
+   de divulgación responsable — puro recon, útil para un pentest
+   autorizado/bug bounty, no una vulnerabilidad en sí.
+5. **App Links/Universal Links** (`discover_app_associations`):
+   `assetlinks.json` (Android) y `apple-app-site-association` (iOS) —
+   qué apps móviles puede reclamar el dominio, más un chequeo de higiene
+   (`"paths": ["*"]` en iOS, alcance más amplio del necesario).
+6. **Fuzzing** (el resto de este módulo, ya existía): gate barato
    (`config.API_PROBE_PATHS`) antes de fuzzear con `config.WORDLIST_API`.
 
 OJO al anclaje del fuzzing: las entradas de api-endpoints.txt YA empiezan
@@ -21,7 +28,8 @@ se reutiliza `fuzzing.run_ffuf` tal cual (ya apunta a `{base_url}/FUZZ`).
 from __future__ import annotations
 
 import json
-from urllib.parse import quote, urljoin
+from datetime import datetime, timezone
+from urllib.parse import quote, urljoin, urlparse
 
 from .. import config
 from ..http_client import HttpClient
@@ -78,6 +86,32 @@ def _parse_openapi_spec(data: dict) -> list[dict]:
     return out
 
 
+def _spec_path_prefix(data: dict, base_url: str) -> str:
+    """Prefijo de ruta que la spec declara para TODAS sus operaciones:
+    `basePath` (Swagger 2.0) o la ruta de `servers[0].url` (OpenAPI 3) si es
+    relativa o apunta al mismo host. Sin prefijo, "" (comportamiento de antes).
+
+    Bug silencioso: una spec con `basePath: /api/v1` y `paths: {"/users": ...}`
+    se volcaba como `/users` en vez de `/api/v1/users` — cada Endpoint apuntaba
+    a una ruta inexistente y todo lo que lo consume (CORS en endpoints,
+    --active-probes) recibía 404 sin ningún aviso, indistinguible de "limpio".
+    Un `servers` que apunta a OTRO host se ignora a propósito: esos endpoints
+    no son de este objetivo.
+    """
+    base_path = data.get("basePath")
+    if isinstance(base_path, str) and base_path.strip("/"):
+        return "/" + base_path.strip("/")
+    servers = data.get("servers")
+    if isinstance(servers, list) and servers and isinstance(servers[0], dict):
+        server_url = servers[0].get("url")
+        if isinstance(server_url, str) and "{" not in server_url:
+            parsed = urlparse(server_url)
+            same_host = not parsed.netloc or parsed.netloc.lower() == urlparse(base_url).netloc.lower()
+            if same_host and parsed.path.strip("/"):
+                return "/" + parsed.path.strip("/")
+    return ""
+
+
 def discover_openapi(client: HttpClient, host: HostResult, base_url: str) -> list[Finding]:
     """Prueba `config.OPENAPI_PROBE_PATHS` y, con la primera que devuelva
     una spec real (JSON con "paths" y "swagger"/"openapi"), vuelca todas
@@ -98,8 +132,10 @@ def discover_openapi(client: HttpClient, host: HostResult, base_url: str) -> lis
 
         existing_keys = {ep.key for ep in host.endpoints}
         new_endpoints = []
+        prefix = _spec_path_prefix(data, base_url)
         for entry in entries:
-            url = urljoin(f"{base_url}/", entry["path"].lstrip("/"))
+            path = f"{prefix}/{entry['path'].lstrip('/')}" if prefix else entry["path"]
+            url = urljoin(f"{base_url}/", path.lstrip("/"))
             ep = Endpoint(url=url, method=entry["method"], params=entry["params"],
                           source="openapi", found_in=f"{base_url}/{probe_path}",
                           body_type=entry["body_type"])
@@ -148,6 +184,14 @@ def discover_oauth_metadata(client: HttpClient, host: HostResult, base_url: str)
             if not isinstance(url, str) or not url.startswith(("http://", "https://")):
                 continue
             discovered.append(f"{meta_key}: {url}")
+            # Solo endpoints del PROPIO host pasan a host.endpoints. Un IdP
+            # externo (login.microsoftonline.com, accounts.google.com, un
+            # Keycloak de otro dominio...) se sigue listando en el detalle del
+            # hallazgo, pero registrarlo como Endpoint lo convertía en objetivo
+            # de cors.check_endpoints y de --active-probes — tráfico de prueba
+            # contra un tercero fuera del alcance autorizado.
+            if urlparse(url).netloc.lower() != urlparse(base_url).netloc.lower():
+                continue
             ep = Endpoint(url=url, method="GET", source="oauth_metadata",
                           found_in=f"{base_url}/{probe_path}")
             if ep.key not in existing_keys:
@@ -172,6 +216,141 @@ def discover_oauth_metadata(client: HttpClient, host: HostResult, base_url: str)
                        "cualquiera puede registrar un client_id/secret propio. Verificar "
                        "manualmente con una petición POST sin credenciales.",
             ))
+    return findings
+
+
+def _parse_security_txt(text: str) -> dict[str, list[str]]:
+    """`Clave: valor` por línea (RFC 9116); `#` inicia comentario, varias
+    líneas pueden repetir la misma clave (p. ej. dos `Contact:`), así que
+    cada valor se acumula en una lista.
+    """
+    fields: dict[str, list[str]] = {}
+    for raw_line in text.splitlines():
+        line = raw_line.split("#", 1)[0].strip()
+        if not line or ":" not in line:
+            continue
+        key, _, value = line.partition(":")
+        key, value = key.strip(), value.strip()
+        if key and value:
+            fields.setdefault(key, []).append(value)
+    return fields
+
+
+def discover_security_txt(client: HttpClient, host: HostResult, base_url: str) -> list[Finding]:
+    """RFC 9116: contacto/política de divulgación responsable. Puro recon
+    (saber que existe una vía de contacto formal es útil para un pentest
+    autorizado/bug bounty), no una vulnerabilidad — por eso CERTAIN/INFO.
+    Validado por contenido: "Contact" es el único campo obligatorio del
+    RFC, así que su ausencia descarta un 200 "no encontrado" genérico.
+    """
+    for probe_path in config.SECURITY_TXT_PROBE_PATHS:
+        res = client.get(f"{base_url}/{probe_path}", timeout=10)
+        if not res.ok or res.status_code != 200:
+            continue
+        fields = _parse_security_txt(res.text)
+        if "Contact" not in fields:
+            continue
+
+        findings = [Finding(
+            title=f"security.txt publicado: /{probe_path}",
+            severity=Severity.INFO, confidence=Confidence.CERTAIN, module=MODULE_NAME,
+            reference="https://www.rfc-editor.org/rfc/rfc9116",
+            detail=f"Contact: {', '.join(fields['Contact'])}"
+                   + (f" | Policy: {', '.join(fields['Policy'])}" if "Policy" in fields else "")
+                   + (f" | Acknowledgments: {', '.join(fields['Acknowledgments'])}"
+                      if "Acknowledgments" in fields else ""),
+        )]
+
+        expires = fields.get("Expires", [None])[0]
+        if expires:
+            try:
+                expiry = datetime.fromisoformat(expires.replace("Z", "+00:00"))
+                if expiry < datetime.now(timezone.utc):
+                    findings.append(Finding(
+                        title="security.txt caducado", severity=Severity.LOW,
+                        confidence=Confidence.TENTATIVE, module=MODULE_NAME,
+                        detail=f"Expires: {expires} ya ha pasado — RFC 9116 recomienda tratar "
+                               "un security.txt caducado como no fiable; puede ser un indicio "
+                               "de que el proceso de seguridad detrás ya no se mantiene.",
+                    ))
+            except ValueError:
+                pass
+        return findings
+    return []
+
+
+def discover_app_associations(client: HttpClient, host: HostResult, base_url: str) -> list[Finding]:
+    """App Links (Android, `assetlinks.json`) / Universal Links (iOS,
+    `apple-app-site-association`): qué apps móviles puede "reclamar" el
+    dominio para abrir enlaces dentro de la app en vez del navegador. Puro
+    recon (nombres de paquete/App ID reales del mismo propietario), más un
+    único chequeo de higiene: `"paths": ["*"]` en iOS permite que CUALQUIER
+    ruta del dominio abra la app — alcance más amplio del que casi
+    cualquier integración necesita de verdad.
+    """
+    findings: list[Finding] = []
+
+    res = client.get(f"{base_url}/{config.ASSETLINKS_PROBE_PATH}", timeout=10)
+    if res.ok and res.status_code == 200:
+        try:
+            data = json.loads(res.text)
+        except ValueError:
+            data = None
+        if isinstance(data, list):
+            packages = sorted({
+                entry["target"]["package_name"]
+                for entry in data
+                if isinstance(entry, dict) and isinstance(entry.get("target"), dict)
+                and isinstance(entry["target"].get("package_name"), str)
+            })
+            if packages:
+                findings.append(Finding(
+                    title=f"assetlinks.json publicado: /{config.ASSETLINKS_PROBE_PATH}",
+                    severity=Severity.INFO, confidence=Confidence.CERTAIN, module=MODULE_NAME,
+                    reference="https://developer.android.com/training/app-links/verify-android-applinks",
+                    detail=f"App(s) Android autorizada(s) a reclamar enlaces de este dominio: "
+                           f"{', '.join(packages)}.",
+                ))
+
+    for probe_path in config.APPLE_APP_SITE_ASSOCIATION_PROBE_PATHS:
+        res = client.get(f"{base_url}/{probe_path}", timeout=10)
+        if not res.ok or res.status_code != 200:
+            continue
+        try:
+            data = json.loads(res.text)
+        except ValueError:
+            continue
+        applinks = data.get("applinks") if isinstance(data, dict) else None
+        details = applinks.get("details") if isinstance(applinks, dict) else None
+        if not isinstance(details, list) or not details:
+            continue
+
+        app_ids = sorted({
+            d.get("appID") or (d.get("appIDs") or [None])[0]
+            for d in details if isinstance(d, dict) and (d.get("appID") or d.get("appIDs"))
+        } - {None})
+        findings.append(Finding(
+            title=f"apple-app-site-association publicado: /{probe_path}",
+            severity=Severity.INFO, confidence=Confidence.CERTAIN, module=MODULE_NAME,
+            reference="https://developer.apple.com/documentation/xcode/supporting-universal-links-in-your-app",
+            detail=f"App(s) iOS autorizada(s) a reclamar enlaces de este dominio: "
+                   f"{', '.join(app_ids) or '—'}.",
+        ))
+
+        wildcard_paths = any(
+            "*" in (d.get("paths") or []) for d in details if isinstance(d, dict)
+        )
+        if wildcard_paths:
+            findings.append(Finding(
+                title="Universal Links permite cualquier ruta del dominio ('*')",
+                severity=Severity.LOW, confidence=Confidence.TENTATIVE, module=MODULE_NAME,
+                detail="Al menos una entrada de apple-app-site-association tiene \"paths\": "
+                       "[\"*\"] — la app móvil se abre para cualquier URL del dominio, un "
+                       "alcance más amplio del que casi cualquier integración necesita; "
+                       "revisar si es intencional.",
+            ))
+        break
+
     return findings
 
 
@@ -271,6 +450,8 @@ def discover(client: HttpClient, host: HostResult, base_url: str,
     findings += discover_openapi(client, host, base_url)
     findings += discover_graphql(client, host, base_url)
     findings += discover_oauth_metadata(client, host, base_url)
+    findings += discover_security_txt(client, host, base_url)
+    findings += discover_app_associations(client, host, base_url)
 
     if not fuzz_enabled:
         return findings
@@ -282,7 +463,8 @@ def discover(client: HttpClient, host: HostResult, base_url: str,
     try:
         run = fuzzing.run_ffuf(base_url, wordlist=config.WORDLIST_API,
                                max_seconds=max_seconds, cookie_header=cookie_header, proxy=proxy,
-                               rate_limit=rate_limit)
+                               rate_limit=rate_limit,
+                               scope_rules=getattr(client, "scope_rules", None))
     except FileNotFoundError:
         findings.append(Finding(
             title="Descubrimiento de API omitido", severity=Severity.INFO, module=MODULE_NAME,

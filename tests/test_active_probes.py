@@ -579,3 +579,203 @@ def test_run_oob_respects_manual_param_target():
     assert all("q" in f.detail or "'q'" in f.title for f in findings if "SSRF" not in f.title) or findings
     # el objetivo manual se usa en vez de host.endpoints
     assert all("other" not in f.detail for f in findings)
+
+
+# ------------------------------- confirmación real vía --oob-server (requestrepo)
+
+def test_extract_oob_markers_recovers_marker_id_from_each_finding():
+    client = FakeClient(lambda method, url, params: ok("ok"))
+    host = HostResult(hostname="t.example")
+    host.endpoints = [ep({"stockApi": "http://internal/", "name": "x"})]
+
+    findings = ap.run_oob(client, host, "abc.oast.fun")
+    registry = ap.extract_oob_markers(findings, "abc.oast.fun")
+    assert len(registry) == len(findings)
+    for marker_id, finding in registry.items():
+        assert len(marker_id) == 12
+        assert f"{marker_id}.abc.oast.fun" in finding.detail
+
+
+def test_extract_oob_markers_ignores_findings_from_a_different_domain():
+    client = FakeClient(lambda method, url, params: ok("ok"))
+    host = HostResult(hostname="t.example")
+    host.endpoints = [ep({"name": "x"})]
+    findings = ap.run_oob(client, host, "abc.oast.fun")
+    assert ap.extract_oob_markers(findings, "other.oast.fun") == {}
+
+
+def test_apply_oob_confirmations_upgrades_matched_finding():
+    client = FakeClient(lambda method, url, params: ok("ok"))
+    host = HostResult(hostname="t.example")
+    host.endpoints = [ep({"stockApi": "http://internal/"})]
+    findings = ap.run_oob(client, host, "abc.oast.fun")
+    registry = ap.extract_oob_markers(findings, "abc.oast.fun")
+    marker_id, finding = next(iter(registry.items()))
+
+    interactions = [{"type": "http", "headers": {"Host": f"{marker_id}.abc.oast.fun"}}]
+    confirmed = ap.apply_oob_confirmations(registry, interactions)
+
+    assert confirmed == 1
+    assert finding.severity == Severity.HIGH
+    assert finding.confidence == Confidence.CERTAIN
+    assert finding.title.startswith("[CONFIRMADO vía OOB]")
+    assert "http" in finding.detail
+
+
+def test_apply_oob_confirmations_leaves_unmatched_findings_untouched():
+    client = FakeClient(lambda method, url, params: ok("ok"))
+    host = HostResult(hostname="t.example")
+    host.endpoints = [ep({"name": "x"})]
+    findings = ap.run_oob(client, host, "abc.oast.fun")
+    registry = ap.extract_oob_markers(findings, "abc.oast.fun")
+    original_severities = {id(f): f.severity for f in findings}
+
+    confirmed = ap.apply_oob_confirmations(registry, [])
+
+    assert confirmed == 0
+    assert all(f.severity == original_severities[id(f)] for f in findings)
+
+
+def test_apply_oob_confirmations_only_upgrades_the_matching_marker():
+    client = FakeClient(lambda method, url, params: ok("ok"))
+    host = HostResult(hostname="t.example")
+    host.endpoints = [ep({"a": "x", "b": "y"})]
+    findings = ap.run_oob(client, host, "abc.oast.fun")
+    registry = ap.extract_oob_markers(findings, "abc.oast.fun")
+    assert len(registry) >= 2
+    target_marker, target_finding = next(iter(registry.items()))
+    other_findings = [f for f in findings if f is not target_finding]
+
+    interactions = [{"type": "dns", "name": f"{target_marker}.abc.oast.fun"}]
+    ap.apply_oob_confirmations(registry, interactions)
+
+    assert target_finding.confidence == Confidence.CERTAIN
+    assert all(f.confidence == Confidence.TENTATIVE for f in other_findings)
+
+
+# ------------------------------------------------- IDOR con ID en la ruta
+# (`/orders/4`, estilo REST) — hueco real confirmado probando un lab propio:
+# ni query string ni `--param` aceptaban un ID puesto directamente en la URL.
+
+def path_ep(url="https://t.example/orders/4", method="GET"):
+    return Endpoint(url=url, method=method, params={}, source="manual")
+
+
+def test_path_id_segment_only_matches_pure_digits():
+    assert ap._path_id_segment("https://t.example/orders/4") == "4"
+    assert ap._path_id_segment("https://t.example/orders/4/") == "4"
+    assert ap._path_id_segment("https://t.example/orders/abc") is None
+    assert ap._path_id_segment("https://t.example/orders") is None
+
+
+def test_neighbor_path_url_replaces_only_last_segment():
+    assert ap._neighbor_path_url("https://t.example/orders/4", "5") == "https://t.example/orders/5"
+    assert ap._neighbor_path_url("https://t.example/v1/orders/4", "5") == "https://t.example/v1/orders/5"
+
+
+def test_path_idor_detected_on_different_200_body():
+    def responder(method, url, params):
+        if url.endswith("/5"):
+            return ok("pedido de otro usuario")
+        return ok("pedido original")
+    client = FakeClient(responder)
+    findings = ap.probe_endpoint(client, path_ep(), authenticated=True)
+    titles = [f.title for f in findings]
+    assert any("ID de la ruta" in t for t in titles)
+    assert findings[0].severity == Severity.HIGH  # authenticated=True
+    assert findings[0].evidence.url == "https://t.example/orders/5"
+
+
+def test_path_idor_severity_medium_when_unauthenticated():
+    def responder(method, url, params):
+        return ok("pedido de otro usuario" if url.endswith("/5") else "pedido original")
+    client = FakeClient(responder)
+    findings = ap.probe_endpoint(client, path_ep(), authenticated=False)
+    assert findings[0].severity == Severity.MEDIUM
+
+
+def test_path_idor_not_flagged_when_denied():
+    def responder(method, url, params):
+        return ok("Access denied" if url.endswith("/5") else "pedido original")
+    client = FakeClient(responder)
+    findings = ap.probe_endpoint(client, path_ep(), authenticated=True)
+    assert not any("ID de la ruta" in f.title for f in findings)
+
+
+def test_path_idor_not_flagged_when_identical():
+    client = FakeClient(lambda m, u, p: ok("mismo contenido siempre"))
+    findings = ap.probe_endpoint(client, path_ep(), authenticated=True)
+    assert not any("ID de la ruta" in f.title for f in findings)
+
+
+def test_path_idor_ignored_for_non_get_methods():
+    client = FakeClient(lambda m, u, p: ok("pedido de otro"))
+    findings = ap.probe_endpoint(client, path_ep(method="POST"), authenticated=True)
+    assert not any("ID de la ruta" in f.title for f in findings)
+
+
+def test_run_includes_endpoints_with_a_path_id_but_no_params():
+    client = FakeClient(lambda m, u, p: ok("ok"))
+    host = HostResult(hostname="t.example")
+    no_params_no_id = Endpoint(url="https://t.example/health", method="GET", params={})
+    host.endpoints = [path_ep(), no_params_no_id]
+    ap.run(client, host)
+    requested_urls = {c["url"] for c in client.calls}
+    assert "https://t.example/orders/4" in requested_urls  # tenía ID en la ruta: sí se probó
+    assert "https://t.example/health" not in requested_urls  # ni params ni ID: no se prueba (igual que antes)
+
+
+def test_argparse_param_accepts_a_bare_path_id():
+    endpoint = ap.argparse_param("https://t.example/orders/4")
+    assert endpoint.params == {}
+    assert ap._path_id_segment(endpoint.url) == "4"
+
+
+def test_argparse_param_still_rejects_url_without_query_or_path_id():
+    with pytest.raises(argparse.ArgumentTypeError):
+        ap.argparse_param("https://t.example/orders")
+
+
+def test_dual_session_path_idor_confirmed_when_b_sees_identical_content():
+    def responder(auth, method, url, params):
+        return ok("pedido #4 de Bob")  # mismo contenido para alice y bob
+    client_a = _TwoSessionClient(responder, auth=AuthContext({"session": "alice-session"}))
+    client_b = _TwoSessionClient(responder, auth=AuthContext({"session": "bob-session"}))
+    host = HostResult(hostname="t.example")
+    host.endpoints = [path_ep()]
+
+    findings = ap.probe_dual_session(client_a, client_b, host)
+    assert len(findings) == 1
+    assert "ruta" in findings[0].title.lower()
+    assert findings[0].confidence == Confidence.CERTAIN
+    assert findings[0].severity == Severity.HIGH
+
+
+def test_dual_session_path_idor_not_flagged_when_b_denied():
+    def responder(auth, method, url, params):
+        if auth.cookies.get("session") == "bob-session":
+            return ok("Access denied", status=403)
+        return ok("pedido #4 de Bob")
+    client_a = _TwoSessionClient(responder, auth=AuthContext({"session": "alice-session"}))
+    client_b = _TwoSessionClient(responder, auth=AuthContext({"session": "bob-session"}))
+    host = HostResult(hostname="t.example")
+    host.endpoints = [path_ep()]
+
+    assert ap.probe_dual_session(client_a, client_b, host) == []
+
+
+def test_dual_session_checks_the_manual_param_endpoint_not_just_host_endpoints():
+    # Bug real: `--param ".../orders/4" --cookie2 ...` no hacía NADA — esta
+    # función solo miraba host.endpoints, nunca el endpoint manual. Afecta
+    # igual a un `--param` con query string, no solo al de ID en la ruta.
+    def responder(auth, method, url, params):
+        return ok("mismo contenido para las dos sesiones")
+    client_a = _TwoSessionClient(responder, auth=AuthContext({"session": "a"}))
+    client_b = _TwoSessionClient(responder, auth=AuthContext({"session": "b"}))
+    host = HostResult(hostname="t.example")
+    host.endpoints = []  # vacío a propósito: el objetivo es SOLO el manual
+
+    findings = ap.probe_dual_session(client_a, client_b, host, manual=path_ep())
+    assert len(findings) == 1
+    assert "ruta" in findings[0].title.lower()
+    assert findings[0].confidence == Confidence.CERTAIN

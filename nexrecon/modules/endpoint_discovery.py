@@ -30,16 +30,40 @@ from urllib.parse import parse_qsl, urldefrag, urljoin, urlparse
 
 from bs4 import BeautifulSoup
 
+from .. import config
 from ..http_client import HttpClient
 from ..models import Confidence, Endpoint, Finding, HostResult, Severity
 
 MODULE_NAME = "endpoint_discovery"
+
+# Nombre de visualización para cada clave de config.JS_LIBRARY_BANNER_PATTERNS
+# (que está en minúsculas porque también es la clave de OSV_ECOSYSTEM_MAP).
+_JS_BANNER_DISPLAY_NAMES = {
+    "jquery": "jQuery", "bootstrap": "Bootstrap", "vue": "Vue",
+    "handlebars": "Handlebars", "dompurify": "DOMPurify", "angularjs": "AngularJS",
+}
+_JS_BANNER_PATTERNS = {
+    tech: re.compile(pattern) for tech, pattern in config.JS_LIBRARY_BANNER_PATTERNS.items()
+}
 
 # 30 en vez de 20: ahora compiten por el mismo tope las páginas de fuzzing
 # Y las de sitemap.xml (ver MAX_SITEMAP_URLS); se sube un poco el límite
 # para no desplazar del todo a uno de los dos.
 MAX_PAGES = 30
 MAX_SCRIPTS = 15
+# Segundo nivel de rastreo: páginas de navegación simple (sin query string)
+# descubiertas DENTRO de las páginas ya visitadas — nunca en sitemap.xml ni
+# entre los hits de fuzzing (ver extract_plain_links). Tope bajo a propósito:
+# es solo para alcanzar la página inmediatamente enlazada tras un login
+# (p. ej. "Mi cuenta"), no para replicar un crawler de propósito general.
+MAX_SECOND_LEVEL_PAGES = 10
+# Igual que lo anterior, pero para enlaces CON query string encontrados en las
+# páginas ya visitadas (p. ej. "Mi cuenta" como `/my-account?id=wiener`, forma
+# habitual en apps que ponen el id del usuario en el propio enlace del nav).
+# `parse_html` ya los registra como `Endpoint`, pero eso nunca implicó
+# descargar la página enlazada. Una sola visita por "forma" (ruta + nombres de
+# parámetro, ver `_link_shape`): `/product?productId=1..20` cuenta como una.
+MAX_SECOND_LEVEL_QUERY_PAGES = 5
 MAX_ENDPOINTS = 300
 MAX_JS_CHARS = 3_000_000
 MAX_SITEMAP_URLS = 15
@@ -176,6 +200,20 @@ def _mask(value: str) -> str:
     return f"{value[:4]}…{value[-2:]} ({len(value)} car.)"
 
 
+def detect_js_library_banner(js: str) -> dict[str, str]:
+    """Busca un banner de versión conocido (ver `config.JS_LIBRARY_BANNER_PATTERNS`,
+    verificados contra el bundle real de cada paquete, no adivinados) en un
+    JS ya descargado. Independiente de whatweb — cubre un bundle renombrado/
+    self-hosted o una versión tan nueva que su firma no la reconozca.
+    """
+    found: dict[str, str] = {}
+    for tech, pattern in _JS_BANNER_PATTERNS.items():
+        match = pattern.search(js)
+        if match:
+            found[_JS_BANNER_DISPLAY_NAMES[tech]] = match.group(1)
+    return found
+
+
 def scan_js_secrets(js: str, script_url: str, seen: set[str]) -> list[Finding]:
     """Escanea un bundle JS ya descargado en busca de credenciales filtradas.
 
@@ -287,6 +325,91 @@ def parse_html(html: str, page_url: str) -> tuple[list[Endpoint], list[str]]:
 
     scripts = [urljoin(page_url, s["src"]) for s in soup.find_all("script", src=True)]
     return endpoints, scripts
+
+
+def extract_plain_links(html: str, page_url: str, base_url: str) -> list[str]:
+    """Enlaces `<a href>` SIN query string, propios del host y no estáticos
+    — `parse_html` los descarta a propósito como `Endpoint` (nada que
+    sondear sin parámetros), pero su CONTENIDO puede llevar a más
+    formularios/scripts detrás de un login. Bug real encontrado probando
+    un lab de PortSwigger: un enlace de navegación simple como "Mi cuenta"
+    (solo visible autenticado, `--cookie`) nunca se visitaba — `discover`
+    solo rastreaba `base_url`, sitemap.xml y los hits de fuzzing, nunca
+    los enlaces que las propias páginas ya visitadas iban revelando.
+    """
+    soup = BeautifulSoup(html, "html.parser")
+    links: list[str] = []
+    for a in soup.find_all("a", href=True):
+        href = urljoin(page_url, a["href"])
+        parsed = urlparse(href)
+        if parsed.scheme not in ("http", "https") or "?" in href:
+            continue
+        if not _same_host(href, base_url) or _is_static(parsed.path):
+            continue
+        links.append(urldefrag(href)[0])
+    return links
+
+
+def _link_shape(url: str) -> tuple[str, tuple[str, ...]]:
+    parsed = urlparse(url)
+    names = tuple(sorted({k for k, _ in parse_qsl(parsed.query, keep_blank_values=True)}))
+    return parsed.path or "/", names
+
+
+def extract_query_links(html: str, page_url: str, base_url: str) -> list[str]:
+    """Enlaces `<a href>` CON query string, propios del host y no estáticos,
+    como URL completa (query incluida, sin fragmento) y uno solo por forma
+    (ruta + nombres de parámetro) — complemento de `extract_plain_links`.
+
+    `parse_html` ya registra estos enlaces como `Endpoint`, pero eso solo
+    guarda la URL: nunca se descargaba la página enlazada para buscar sus
+    propios formularios/scripts. Hueco real del mismo lab de PortSwigger
+    que motivó `extract_plain_links`: el enlace "Mi cuenta" suele llevar el
+    id del usuario (`/my-account?id=wiener`), así que
+    `extract_plain_links` lo descartaba por tener `?` y la página de cuenta
+    (con el JS que llama a la API) seguía sin visitarse.
+    """
+    soup = BeautifulSoup(html, "html.parser")
+    links: list[str] = []
+    seen_shapes: set[tuple] = set()
+    for a in soup.find_all("a", href=True):
+        href = urldefrag(urljoin(page_url, a["href"]))[0]
+        parsed = urlparse(href)
+        if parsed.scheme not in ("http", "https") or not parsed.query:
+            continue
+        if not _same_host(href, base_url) or _is_static(parsed.path):
+            continue
+        shape = _link_shape(href)
+        if shape in seen_shapes:
+            continue
+        seen_shapes.add(shape)
+        links.append(href)
+    return links
+
+
+def extract_inline_scripts(html: str) -> list[str]:
+    """Contenido de los `<script>` INLINE (sin `src`) de una página.
+
+    Hasta ahora solo se analizaban los `<script src>` propios del host: una
+    llamada AJAX escrita directamente en la página (p. ej.
+    `<script>fetch('/accountDetails', {credentials: 'include'})</script>`,
+    patrón muy habitual en páginas de cuenta pequeñas y en los labs de
+    PortSwigger) nunca llegaba a `extract_js_endpoints`. Se ignoran los
+    bloques de datos (`application/json`, `ld+json`) y plantillas, que no
+    son código ejecutable.
+    """
+    soup = BeautifulSoup(html, "html.parser")
+    blocks: list[str] = []
+    for tag in soup.find_all("script"):
+        if tag.get("src"):
+            continue
+        kind = (tag.get("type") or "").lower()
+        if kind and "javascript" not in kind and kind != "module":
+            continue
+        body = tag.string or tag.get_text() or ""
+        if body.strip():
+            blocks.append(body[:MAX_JS_CHARS])
+    return blocks
 
 
 # -------------------------------------------------------------------- JS
@@ -419,6 +542,26 @@ def _candidate_pages(host: HostResult, base_url: str, sitemap_pages: list[str] =
     return list(dict.fromkeys(pages))[:MAX_PAGES]
 
 
+def _round_robin_scripts(scripts_by_page: list[list[str]]) -> list[str]:
+    """Une los scripts de cada página tomando uno de cada página por turno
+    (deduplicado). Con la raíz primero, sus scripts siguen yendo por delante
+    en cada vuelta; lo que cambia es que una página posterior ya no queda sin
+    ninguno de los suyos cuando la raíz sola llenaría el tope.
+    """
+    ordered: list[str] = []
+    seen: set[str] = set()
+    queues = [list(dict.fromkeys(page)) for page in scripts_by_page]
+    while any(queues):
+        for queue in queues:
+            while queue:
+                script = queue.pop(0)
+                if script not in seen:
+                    seen.add(script)
+                    ordered.append(script)
+                    break
+    return ordered
+
+
 def discover(client: HttpClient, host: HostResult, base_url: str) -> list[Finding]:
     """Rellena `host.endpoints` y devuelve hallazgos (source maps, secretos en JS)."""
     findings: list[Finding] = []
@@ -437,22 +580,104 @@ def discover(client: HttpClient, host: HostResult, base_url: str) -> list[Findin
             module=MODULE_NAME, confidence=Confidence.TENTATIVE,
         ))
 
-    scripts: list[str] = []
-    for page in _candidate_pages(host, base_url, sitemap_pages):
+    # Endpoints que ya estuvieran en host.endpoints ANTES de esta llamada (otra
+    # fuente que corriera antes, p. ej. URLs históricas de un subdominio): antes
+    # la asignación final `host.endpoints = sorted(seen...)` los sobrescribía
+    # en silencio. Se siembran primero para conservarlos.
+    for ep in host.endpoints:
+        add(ep)
+
+    # Scripts agrupados por página, en orden de visita: el tope MAX_SCRIPTS se
+    # reparte por turnos entre páginas (ver más abajo) en vez de por orden de
+    # llegada — antes, una raíz con 15+ scripts propios agotaba el tope y el JS
+    # específico de una página de segundo nivel (p. ej. el de "Mi cuenta", que
+    # es justo el que llama a la API) nunca se descargaba.
+    scripts_by_page: list[list[str]] = []
+    visited: set[str] = set()
+    html_pages: dict[str, str] = {}  # página pedida -> URL final, solo las que dieron 200/HTML
+    plain_links: list[str] = []
+    query_links: list[str] = []
+
+    def crawl(page: str) -> None:
+        if page in visited:
+            return
+        visited.add(page)
         res = client.get(page)
         if not res.ok or res.status_code != 200 or not _is_html(res):
-            continue
-        eps, page_scripts = parse_html(res.text, res.final_url or page)
+            return
+        page_url = res.final_url or page
+        html_pages[page] = page_url
+        eps, page_scripts = parse_html(res.text, page_url)
         for ep in eps:
             if _same_host(ep.url, base_url):
                 add(ep)
-        scripts += [s for s in page_scripts if _same_host(s, base_url)]  # solo JS propio
+        visited.add(page_url)  # una redirección (p. ej. a /login) no se repite después
+        scripts_by_page.append([s for s in page_scripts if _same_host(s, base_url)])  # solo JS propio
         if page == base_url:
             # Secretos en <script> inline de la página raíz — barato, ya se
             # descargó el HTML para parsear formularios/enlaces.
-            findings += scan_js_secrets(res.text, f"HTML inline de {page}", seen_secrets)
+            findings.extend(scan_js_secrets(res.text, f"HTML inline de {page}", seen_secrets))
+        plain_links.extend(extract_plain_links(res.text, page_url, base_url))
+        query_links.extend(extract_query_links(res.text, page_url, base_url))
+        # JS inline de CUALQUIER página rastreada (no solo la raíz): una
+        # llamada AJAX escrita en la propia página también es un endpoint.
+        for inline_js in extract_inline_scripts(res.text):
+            for ep in extract_js_endpoints(inline_js, f"JS inline de {page_url}", base_url):
+                add(ep)
+            if page != base_url:
+                # Mismo hueco que tenían los endpoints antes de la ronda
+                # anterior: el JS inline de páginas no raíz se analizaba para
+                # endpoints pero NUNCA para secretos — una clave hardcodeada en
+                # el <script> de una página de cuenta/admin (solo visible con
+                # --cookie) pasaba inadvertida. Solo los bloques <script>, no el
+                # HTML entero, para no meter ruido del genérico en formularios.
+                findings.extend(scan_js_secrets(inline_js, f"JS inline de {page_url}", seen_secrets))
 
-    for script_url in list(dict.fromkeys(scripts))[:MAX_SCRIPTS]:
+    for page in _candidate_pages(host, base_url, sitemap_pages):
+        crawl(page)
+
+    # Segundo nivel: enlaces de navegación simple encontrados DENTRO de las
+    # páginas ya visitadas (nunca en sitemap.xml ni en los hits de fuzzing)
+    # — ver extract_plain_links. Sin esto, una página solo alcanzable vía un
+    # enlace de la propia app (p. ej. "Mi cuenta", visible solo autenticado
+    # con --cookie) nunca llegaba a rastrearse, y con ella su JS/API detrás.
+    all_plain_links = list(dict.fromkeys(plain_links))
+    new_links = [link for link in all_plain_links if link not in visited]
+    for link in new_links[:MAX_SECOND_LEVEL_PAGES]:
+        crawl(link)
+
+    # Páginas que se registran ELLAS MISMAS como `Endpoint` GET sin
+    # parámetros: la raíz + los primeros enlaces de nav simples (mismo tope
+    # que arriba). Deliberadamente SEPARADO del rastreo de arriba — bug real
+    # encontrado probando un lab propio: si una página como "/profile" llega
+    # primero como hit de fuzzing (`_candidate_pages`, que no registra nada
+    # por sí solo) y SOLO DESPUÉS como este mismo enlace de nav, el "ya
+    # visitado" de `crawl()` la descartaba en la segunda vuelta sin haberla
+    # registrado nunca en la primera — quedaba rastreada pero invisible para
+    # `param_discovery`/el IDOR de ID en la ruta. Por eso esto no depende de
+    # SI tocó crawl() de nuevo, solo de si la página llegó a cargarse como
+    # HTML 200 por CUALQUIER camino (`html_pages`).
+    for candidate in (base_url, *all_plain_links[:MAX_SECOND_LEVEL_PAGES]):
+        page_url = html_pages.get(candidate)
+        if (page_url and _same_host(page_url, base_url)
+                and not _is_static(urlparse(page_url).path)):
+            add(Endpoint(url=page_url, method="GET", source="page", found_in=page_url))
+
+    # Lo mismo para los enlaces CON query string (ver extract_query_links):
+    # una visita por forma de enlace, con su propio tope, para no gastar el
+    # de los enlaces simples ni rastrear cada `?id=N` de un listado.
+    visited_shapes = {_link_shape(v) for v in visited}
+    new_query_links: list[str] = []
+    for link in dict.fromkeys(query_links):
+        shape = _link_shape(link)
+        if link in visited or shape in visited_shapes:
+            continue
+        visited_shapes.add(shape)
+        new_query_links.append(link)
+    for link in new_query_links[:MAX_SECOND_LEVEL_QUERY_PAGES]:
+        crawl(link)
+
+    for script_url in _round_robin_scripts(scripts_by_page)[:MAX_SCRIPTS]:
         res = client.get(script_url)
         if not res.ok or res.status_code != 200:
             continue
@@ -463,6 +688,17 @@ def discover(client: HttpClient, host: HostResult, base_url: str) -> list[Findin
         if finding:
             findings.append(finding)
         findings += scan_js_secrets(js, script_url, seen_secrets)
+        # Solo AUMENTA host.technologies (nunca pisa lo que whatweb ya puso):
+        # un bundle renombrado puede llevar una versión que whatweb no vio.
+        for tech, version in detect_js_library_banner(js).items():
+            # whatweb nombra el plugin "JQuery" y el banner "jQuery": sin
+            # comparar en minúsculas, la misma librería con la misma versión
+            # entraba dos veces y la segunda pasada de VULN_DB/OSV en cli.py
+            # duplicaba sus CVEs. Solo se omite si ya hay una VERSIÓN real con
+            # otro casing; si whatweb la vio sin versión, el banner sí aporta.
+            if any(k.lower() == tech.lower() and v for k, v in host.technologies.items()):
+                continue
+            host.technologies.setdefault(tech, version)
 
     host.endpoints = sorted(seen.values(), key=lambda e: (e.source, e.url, e.method))
     return findings

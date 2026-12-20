@@ -67,6 +67,19 @@ OSV_ENABLED = os.environ.get("NEXRECON_OSV", "1") != "0"
 OSV_TIMEOUT = int(os.environ.get("NEXRECON_OSV_TIMEOUT", "15"))
 
 # tech (en minúsculas, como lo devuelve whatweb) -> (ecosistema OSV, nombre de paquete)
+#
+# Ampliación a PyPI/Packagist (Python/PHP), verificada contra el código fuente
+# real de los plugins de whatweb (github.com/urbanadventurer/whatweb/plugins),
+# no adivinada: solo entran tecnologías cuyo plugin SÍ extrae una versión real
+# parseable (una vez por regex/firma de contenido, no solo "está presente").
+# Deliberadamente NO incluidos, aunque tengan plugin: Django/Laravel/Symfony/
+# CodeIgniter (sus plugins solo detectan una cookie de sesión por nombre, sin
+# ningún patrón de versión — la entrada nunca llegaría a dispararse, puro
+# relleno) y Struts2/Spring-Framework (Struts2 solo da el major "1" o "2" como
+# placeholder, no una versión real comparable; Spring-Framework no tiene
+# ningún patrón de versión en absoluto). PHP/Python/Java como RUNTIME (no como
+# paquete de un ecosistema) se quedan fuera por el mismo motivo que ya excluía
+# a nginx/Apache en el comentario de arriba: no tienen un "paquete" en OSV.
 OSV_ECOSYSTEM_MAP: dict[str, tuple[str, str]] = {
     "jquery": ("npm", "jquery"),
     "bootstrap": ("npm", "bootstrap"),
@@ -78,7 +91,31 @@ OSV_ECOSYSTEM_MAP: dict[str, tuple[str, str]] = {
     "moment.js": ("npm", "moment"),
     "handlebars": ("npm", "handlebars"),
     "dompurify": ("npm", "dompurify"),
-    # ampliable: PyPI (django, flask), Packagist, etc.
+    "werkzeug": ("PyPI", "werkzeug"),
+    "drupal": ("Packagist", "drupal/core"),
+    "phpmyadmin": ("Packagist", "phpmyadmin/phpmyadmin"),
+}
+
+# Detección de librerías JS por BANNER DE VERSIÓN en el propio contenido del
+# bundle, independiente de whatweb (`endpoint_discovery.detect_js_library_banner`):
+# cubre el caso de un bundle renombrado/self-hosted que whatweb nunca llegaría
+# a fingerprintear, o una versión más nueva que su firma no reconoce todavía.
+# Nombre (= clave de OSV_ECOSYSTEM_MAP en minúsculas) -> regex con UN grupo de
+# captura (la versión). Cada patrón se verificó contra el bundle minificado
+# REAL descargado del paquete de npm correspondiente (no adivinado) antes de
+# añadirlo — así se descubrió que React, Lodash y Moment.js NO llevan versión
+# en su banner (React ni banner con número; Lodash lo omite; Moment.js no
+# tiene banner en absoluto), así que quedan fuera a propósito, y que Vue 3
+# (a diferencia de Vue 2.x) tampoco conserva ningún comentario en su bundle
+# global — el patrón de abajo solo podrá matchear Vue 2.x por ese motivo,
+# documentado aquí para que no parezca un hueco accidental.
+JS_LIBRARY_BANNER_PATTERNS: dict[str, str] = {
+    "jquery": r"jQuery\s+v(\d+\.\d+\.\d+)",
+    "bootstrap": r"Bootstrap\s+v(\d+\.\d+\.\d+)",
+    "vue": r"Vue\.js\s+v(\d+\.\d+\.\d+)",
+    "handlebars": r"handlebars\s+v(\d+\.\d+\.\d+)",
+    "dompurify": r"DOMPurify\s+(\d+\.\d+\.\d+)",
+    "angularjs": r"AngularJS\s+v(\d+\.\d+\.\d+)",
 }
 
 # EPSS + CISA KEV: capa de PRIORIZACIÓN encima de la severidad (no la
@@ -103,6 +140,18 @@ WORDLIST_API = os.environ.get(
 )
 API_FUZZ_MAX_SECONDS = int(os.environ.get("NEXRECON_API_FUZZ_MAX_SECONDS", "60"))
 API_PROBE_PATHS = ("api", "api/v1", "api/v2", "rest")
+
+# Descubrimiento de parámetros OCULTOS estilo Arjun (`modules/param_discovery.py`,
+# bajo --active-probes): wordlist de SecLists con nombres de parámetro
+# habituales vistos en Burp/apps reales (burp-parameter-names.txt). Tope
+# duro de líneas leídas y tamaño de lote para que el coste en peticiones
+# quede acotado, igual que WORDLIST_API con API_FUZZ_MAX_SECONDS.
+WORDLIST_PARAMS = os.environ.get(
+    "NEXRECON_WORDLIST_PARAMS",
+    "/usr/share/seclists/Discovery/Web-Content/burp-parameter-names.txt",
+)
+PARAM_DISCOVERY_MAX_CANDIDATES = int(os.environ.get("NEXRECON_PARAM_DISCOVERY_MAX_CANDIDATES", "400"))
+PARAM_DISCOVERY_BATCH_SIZE = int(os.environ.get("NEXRECON_PARAM_DISCOVERY_BATCH_SIZE", "20"))
 # Palabras en una ruta de API que la hacen interesante por sí sola.
 API_SENSITIVE_HINTS = (
     "user", "admin", "token", "key", "secret", "internal",
@@ -209,7 +258,84 @@ VULN_DB: list[VulnEntry] = [
     VulnEntry("phpMyAdmin", "4.8.2", "", "CVE-2018-12613",
               "LFI vía parámetro target, permite incluir ficheros arbitrarios",
               "https://nvd.nist.gov/vuln/detail/CVE-2018-12613"),
+
+    # CVE-2022-26134 (Confluence, en catálogo CISA KEV): RCE no autenticado
+    # vía OGNL injection. whatweb SÍ extrae la versión real del footer
+    # ("Powered by ... Confluence X.Y.Z"), verificado contra el plugin real
+    # (confluence.rb). El aviso oficial de Atlassian publica un fixed_in
+    # DISTINTO por rama (mismo patrón que Tomcat/PHP más arriba, solo que con
+    # 7 ramas en vez de 3): cualquier versión por debajo de 7.4.17 (todo lo
+    # anterior, sin rama propia publicada) y, dentro de cada rama 7.13.x a
+    # 7.18.x, por debajo de su propio fix. HUECO CONOCIDO, documentado aquí a
+    # propósito: las ramas 7.5.x-7.12.x no tienen un fixed_in propio en el
+    # aviso (estaban fuera de soporte en 2022) — quedan sin cobertura
+    # explícita en vez de forzar una comparación que podría ser un falso
+    # positivo o negativo sin confirmar, mismo criterio que ya se aplicó al
+    # límite de Citrix NetScaler (ver active_probes/cors — no se añadió por
+    # el mismo motivo: imprecisión de versión).
+    VulnEntry("Confluence", "7.4.17", "", "CVE-2022-26134",
+              "OGNL injection no autenticada, RCE (ramas sin fix propio por "
+              "debajo de 7.4.17 — ver nota de huecos arriba)",
+              "https://nvd.nist.gov/vuln/detail/CVE-2022-26134"),
+    VulnEntry("Confluence", "7.13.7", "7.13.", "CVE-2022-26134",
+              "OGNL injection no autenticada, RCE (rama 7.13.x)",
+              "https://nvd.nist.gov/vuln/detail/CVE-2022-26134"),
+    VulnEntry("Confluence", "7.14.3", "7.14.", "CVE-2022-26134",
+              "OGNL injection no autenticada, RCE (rama 7.14.x)",
+              "https://nvd.nist.gov/vuln/detail/CVE-2022-26134"),
+    VulnEntry("Confluence", "7.15.2", "7.15.", "CVE-2022-26134",
+              "OGNL injection no autenticada, RCE (rama 7.15.x)",
+              "https://nvd.nist.gov/vuln/detail/CVE-2022-26134"),
+    VulnEntry("Confluence", "7.16.4", "7.16.", "CVE-2022-26134",
+              "OGNL injection no autenticada, RCE (rama 7.16.x)",
+              "https://nvd.nist.gov/vuln/detail/CVE-2022-26134"),
+    VulnEntry("Confluence", "7.17.4", "7.17.", "CVE-2022-26134",
+              "OGNL injection no autenticada, RCE (rama 7.17.x)",
+              "https://nvd.nist.gov/vuln/detail/CVE-2022-26134"),
+    VulnEntry("Confluence", "7.18.1", "7.18.", "CVE-2022-26134",
+              "OGNL injection no autenticada, RCE (rama 7.18.x)",
+              "https://nvd.nist.gov/vuln/detail/CVE-2022-26134"),
+
+    # CVE-2024-23897 (Jenkins core): lectura arbitraria de ficheros vía el
+    # parser de argumentos de la CLI (args4j), con PoCs públicos. whatweb
+    # extrae la versión real (texto "Jenkins ver. X" o cabecera X-Jenkins),
+    # verificado contra el plugin real (jenkins.rb). Jenkins publica DOS
+    # trenes de versión en paralelo con numeración incompatible entre sí:
+    # "weekly" (dos componentes, ej. "2.441") arreglado en 2.442, y "LTS"
+    # (tres componentes, ej. "2.426.3") con sus propias ramas LTS arregladas
+    # en un parche concreto DENTRO de esa rama — una LTS parcheada (p. ej.
+    # "2.426.3") puede ser numéricamente MENOR que el fix de la rama weekly
+    # ("2.442"), así que una única entrada "< 2.442" la marcaría vulnerable
+    # por error (falso positivo real, no hipotético). De ahí 3 entradas en
+    # vez de una: suelo general (toda rama LTS/weekly claramente anterior a
+    # la que recibió el parche) + las dos ramas LTS que SÍ lo recibieron,
+    # cada una acotada a su propio rango como Tomcat/PHP más arriba. HUECO
+    # CONOCIDO: la rama weekly entre 2.427 y 2.441 (sin ser también una rama
+    # LTS) queda sin cobertura explícita — mismo criterio de preferir un
+    # falso negativo acotado y documentado antes que forzar una comparación
+    # que colisione con una rama LTS ya parcheada.
+    VulnEntry("Jenkins", "2.426.0", "", "CVE-2024-23897",
+              "Lectura arbitraria de ficheros vía la CLI (args4j) — ramas "
+              "claramente anteriores al parche, sin distinguir weekly/LTS",
+              "https://www.jenkins.io/security/advisory/2024-01-24/"),
+    VulnEntry("Jenkins", "2.426.3", "2.426.", "CVE-2024-23897",
+              "Lectura arbitraria de ficheros vía la CLI (args4j) — rama LTS 2.426.x",
+              "https://www.jenkins.io/security/advisory/2024-01-24/"),
+    VulnEntry("Jenkins", "2.440.1", "2.440.", "CVE-2024-23897",
+              "Lectura arbitraria de ficheros vía la CLI (args4j) — rama LTS 2.440.x",
+              "https://www.jenkins.io/security/advisory/2024-01-24/"),
 ]
+
+# Alias de nombre de tecnología (en minúsculas): nombre que REALMENTE emite
+# whatweb -> nombre usado en VULN_DB. Bug silencioso encontrado verificando la
+# tabla contra el código fuente real de los plugins de whatweb: el plugin de
+# Tomcat se renombró a "Apache-Tomcat" hace años (ver la cabecera de
+# plugins/apache-tomcat.rb), así que las 3 entradas de Ghostcat ("Tomcat")
+# nunca podían emparejar con nada detectado por whatweb. Se AÑADE el alias; el
+# nombre original sigue funcionando igual (p. ej. si otra fuente pone "Tomcat").
+TECH_ALIASES: dict[str, str] = {
+    "apache-tomcat": "tomcat",
+}
 
 # Limitación conocida del modelo: "vulnerable si la versión detectada es
 # menor que una versión con fix" (+ `vulnerable_from` opcional para acotar
@@ -385,3 +511,29 @@ OAUTH_METADATA_ENDPOINT_KEYS = (
     "registration_endpoint", "device_authorization_endpoint",
     "end_session_endpoint", "pushed_authorization_request_endpoint",
 )
+
+# security.txt (RFC 9116): contacto/política de divulgación responsable.
+# La ruta correcta según el RFC es .well-known/; security.txt en la raíz
+# es la ubicación LEGACY (pre-RFC, todavía muy usada) — se prueban ambas,
+# la de .well-known primero. "Contact" es el único campo obligatorio del
+# RFC; sin él, es más probable que sea un 200 "no encontrado" que un
+# security.txt real.
+SECURITY_TXT_PROBE_PATHS = (".well-known/security.txt", "security.txt")
+
+# App Links / Universal Links: qué apps móviles puede "reclamar" el
+# dominio. apple-app-site-association se sirve históricamente SIN
+# extensión .json y a menudo sin Content-Type application/json — por eso
+# se parsea con json.loads() igual que el resto de metadatos de este
+# fichero, ignorando el Content-Type real de la respuesta.
+ASSETLINKS_PROBE_PATH = ".well-known/assetlinks.json"
+APPLE_APP_SITE_ASSOCIATION_PROBE_PATHS = (
+    ".well-known/apple-app-site-association", "apple-app-site-association",
+)
+
+# Servidor OOB opcional (`--oob-server`, modules/oob_provider.py), API v2
+# de requestrepo (https://github.com/adrgs/requestrepo) — crea una sesión
+# real y permite confirmar de verdad los hallazgos de `active_probes.run_oob`
+# en vez de dejarlo todo en manos del usuario (eso sigue disponible tal
+# cual con --oob-domain, sin este servidor). Tiempos en segundos.
+OOB_SESSION_TIMEOUT = int(os.environ.get("NEXRECON_OOB_SESSION_TIMEOUT", "15"))
+OOB_POLL_WAIT = int(os.environ.get("NEXRECON_OOB_POLL_WAIT", "20"))  # long-poll, tope del servidor: 60

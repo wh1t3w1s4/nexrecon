@@ -39,8 +39,11 @@ from .modules import (
     historical_urls,
     ip_intel,
     nuclei_scan,
+    oob_provider,
     osv,
+    param_discovery,
     posture,
+    request_hygiene,
     searchsploit_scan,
     sensitive_files,
     subdomains,
@@ -56,7 +59,7 @@ console = Console()
 
 
 def print_banner() -> None:
-    console.print("[bold cyan]Nexrecon[/bold cyan] [yellow]v0.5.0[/yellow] — by w1s4\n")
+    console.print("[bold cyan]Nexrecon[/bold cyan] [yellow]v0.6.0[/yellow] — by w1s4\n")
 
 
 def detect_protocol(client: HttpClient, domain: str) -> str | None:
@@ -206,6 +209,14 @@ def evaluate_host(client: HttpClient, hostname: str, protocol: str | None = None
     host.findings.extend(cors_findings)
     if verbose and cors_findings:
         console.print(f"[red][!] CORS: {len(cors_findings)} hallazgo(s)[/red]")
+
+    hygiene_findings = step(
+        "Comprobando higiene HTTP (Host header/CRLF/métodos)",
+        request_hygiene.check, client, host, base_url,
+    )
+    host.findings.extend(hygiene_findings)
+    if verbose and hygiene_findings:
+        console.print(f"[red][!] Higiene HTTP: {len(hygiene_findings)} hallazgo(s)[/red]")
     host.vulns = vuln_db.check_technologies(host)
     if config.OSV_ENABLED:
         static_cves = {c.strip() for v in host.vulns for c in v.cve.split(",")}
@@ -401,12 +412,19 @@ def evaluate_host(client: HttpClient, hostname: str, protocol: str | None = None
             )
         try:
             run = step("Fuzzing con ffuf", fuzzing.fuzz, base_url, wordlist, max_seconds,
-                       cookie_header, proxy, rate_limit)
+                       cookie_header, proxy, rate_limit, getattr(client, "scope_rules", None))
         except FileNotFoundError as exc:
             run = fuzzing.FuzzRun(results=[])
             host.add_finding("Fuzzing omitido", Severity.INFO, str(exc), module="fuzzing")
             if verbose:
                 console.print(f"[yellow][-] Fuzzing omitido: {exc}[/yellow]")
+
+        if run.excluded_words and verbose:
+            sample = ", ".join(run.excluded_words[:3])
+            console.print(
+                f"[dim]  {len(run.excluded_words)} ruta(s) excluidas del fuzzing para no "
+                f"cerrar la sesión o salir del alcance ({sample})[/dim]"
+            )
 
         if run.truncated:
             host.add_finding(
@@ -464,11 +482,30 @@ def evaluate_host(client: HttpClient, hostname: str, protocol: str | None = None
 
     # Solo lectura (tope de ~55 GET): formularios, enlaces con query, JS propio
     # y páginas listadas en sitemap.xml.
+    techs_before_discovery = set(host.technologies)
     disc_findings = step(
         "Descubriendo endpoints (formularios, enlaces, JS propio)",
         endpoint_discovery.discover, client, host, base_url,
     )
     host.findings.extend(disc_findings)
+
+    # endpoint_discovery puede ampliar host.technologies (banner de versión
+    # en un bundle JS, independiente de whatweb) DESPUÉS de que VULN_DB/OSV
+    # ya corrieran más arriba — segunda pasada acotada a lo nuevo (only_techs),
+    # para no duplicar lo que la primera pasada ya cubrió.
+    new_techs = set(host.technologies) - techs_before_discovery
+    if new_techs:
+        new_vulns = vuln_db.check_technologies(host, only_techs=new_techs)
+        if config.OSV_ENABLED:
+            static_cves = {c.strip() for v in host.vulns for c in v.cve.split(",")}
+            new_vulns += osv.enrich(client, host, static_cves, only_techs=new_techs)
+        host.vulns += new_vulns
+        if verbose and new_vulns:
+            techs_label = ", ".join(sorted(new_techs))
+            console.print(
+                f"[red][!] {len(new_vulns)} vulnerabilidad(es) más vía banner de JS "
+                f"({techs_label})[/red]"
+            )
 
     # Solo lectura, validado por firma de contenido (no solo status code):
     # .git/HEAD, .env, .DS_Store, phpinfo.php, server-status, actuator/env,
@@ -490,9 +527,34 @@ def evaluate_host(client: HttpClient, hostname: str, protocol: str | None = None
     if verbose and api_findings:
         console.print(f"[red][!] API: {len(api_findings)} hallazgo(s)[/red]")
 
+    # cors.check (más arriba) solo prueba la raíz — un CORS mal configurado
+    # en un endpoint AJAX concreto (ver docstring de cors.py: caso real de
+    # un lab, /accountDetails, nunca enlazado desde la raíz) necesita que
+    # endpoint_discovery/api_discovery/sensitive_files ya hayan terminado.
+    cors_endpoint_findings = step(
+        "Comprobando CORS en endpoints descubiertos",
+        cors.check_endpoints, client, host,
+    )
+    host.findings.extend(cors_endpoint_findings)
+    if verbose and cors_endpoint_findings:
+        console.print(
+            f"[red][!] CORS en endpoints: {len(cors_endpoint_findings)} hallazgo(s)[/red]"
+        )
+
     if active_probes_on:
         if verbose:
             console.print("[bold yellow][!] active-probes: enviando payloads de detección...[/bold yellow]")
+        # Antes de las sondas: endpoints GET sin ningún parámetro conocido
+        # se saltan por completo en active_probes.run (if e.params) — esto
+        # les da un primer parámetro real si existe, mutando el propio
+        # Endpoint, para que el paso de abajo ya pueda probarlo.
+        param_findings = step(
+            "Descubriendo parámetros ocultos (estilo Arjun)",
+            param_discovery.discover, client, host,
+        )
+        host.findings.extend(param_findings)
+        if verbose and param_findings:
+            console.print(f"[cyan][+] Parámetros ocultos: {len(param_findings)} descubierto(s)[/cyan]")
         probe_findings = step(
             "Sondas activas (SQLi/XSS/SSTI/IDOR/SSRF)",
             active_probes.run, client, host, manual_param,
@@ -500,7 +562,7 @@ def evaluate_host(client: HttpClient, hostname: str, protocol: str | None = None
         if client2:
             probe_findings += step(
                 "IDOR de doble sesión (--cookie2)",
-                active_probes.probe_dual_session, client, client2, host,
+                active_probes.probe_dual_session, client, client2, host, manual_param,
             )
         if oob_domain:
             probe_findings += step(
@@ -541,7 +603,8 @@ def run_phase2(client: HttpClient, result: ScanResult, subdomain_mode: bool,
                api_fuzz_on: bool = True, proxy: str | None = None,
                archive_enabled: bool = True, rate_limit: float | None = None,
                scope_rules: ScopeRules | None = None, client2: HttpClient | None = None,
-               oob_domain: str | None = None) -> None:
+               oob_domain: str | None = None, oob_server: str | None = None,
+               oob_session: dict | None = None) -> None:
     console.rule("[bold]Fase 2 — Reconocimiento activo[/bold]")
     scope_rules = scope_rules or EMPTY_SCOPE
 
@@ -563,6 +626,36 @@ def run_phase2(client: HttpClient, result: ScanResult, subdomain_mode: bool,
                                api_fuzz_on=api_fuzz_on, proxy=proxy, rate_limit=rate_limit,
                                client2=client2, oob_domain=oob_domain)
     result.hosts[result.target] = root_host
+
+    # --oob-server: a diferencia de --oob-domain a secas, aquí SÍ se puede
+    # confirmar de verdad — se espera un poco a que lleguen interacciones
+    # reales y se sube a HIGH/CERTAIN lo que de verdad se disparó. Un único
+    # poll al final (no uno por endpoint/payload): active_probes.run_oob
+    # solo corre sobre el dominio raíz, así que todos los marcadores de
+    # este escaneo ya están en root_host.findings a estas alturas.
+    if oob_session and oob_domain:
+        marker_registry = active_probes.extract_oob_markers(root_host.findings, oob_domain)
+        if marker_registry:
+            with console.status(
+                f"[cyan]Esperando interacciones OOB en {oob_server} "
+                f"(hasta {config.OOB_POLL_WAIT}s)...[/cyan]"
+            ):
+                interactions = oob_provider.poll_interactions(
+                    client, oob_server, oob_session["token"], wait=config.OOB_POLL_WAIT
+                )
+            confirmed = active_probes.apply_oob_confirmations(marker_registry, interactions)
+            if confirmed:
+                posture.compute_score(root_host)
+                console.print(
+                    f"[bold red][!] OOB: {confirmed} hallazgo(s) confirmados por "
+                    "interacción real[/bold red]"
+                )
+            else:
+                console.print(
+                    "[dim]  OOB: sin interacciones todavía — puede que el payload tarde más "
+                    "en dispararse (p. ej. un admin revisando un reporte). El dominio de esta "
+                    f"sesión sigue vivo: {oob_domain}[/dim]"
+                )
 
     port_findings = []
     for intel in result.ip_intel:
@@ -779,6 +872,20 @@ def argparse_proxy(raw: str) -> str:
     return raw
 
 
+def argparse_oob_server(raw: str) -> str:
+    """`type=` para argparse de `--oob-server` — mismo motivo que
+    `argparse_proxy`: fallar alto aquí con un mensaje claro, no en medio
+    del escaneo con un error de conexión confuso.
+    """
+    parsed = urlparse(raw)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise argparse.ArgumentTypeError(
+            f"'{raw}' no es una URL completa — se esperaba algo como "
+            "'https://requestrepo.com' o la URL de tu instancia autoalojada"
+        )
+    return raw.rstrip("/")
+
+
 def argparse_rate_limit(raw: str) -> float:
     try:
         value = float(raw)
@@ -807,7 +914,13 @@ def build_argparser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="nexrecon", description="Nexrecon — reconocimiento web automatizado"
     )
-    parser.add_argument("target", help="Dominio o subdominio objetivo")
+    parser.add_argument("target", nargs="?", default=None,
+                         help="Dominio o subdominio objetivo. Omitir si se usa --targets-file")
+    parser.add_argument("--targets-file", metavar="fichero.txt",
+                         help="Modo batch: un dominio por línea (líneas vacías y las que "
+                              "empiezan por '#' se ignoran). No se combina con un target "
+                              "posicional; repite el escaneo completo para cada uno, con su "
+                              "propio reporte")
     parser.add_argument("-o", "--output", default=config.DEFAULT_OUTPUT_DIR,
                          help="Carpeta base de resultados")
     parser.add_argument("-n", "--no-export", action="store_true",
@@ -858,6 +971,14 @@ def build_argparser() -> argparse.ArgumentParser:
                               "Collaborator). Bajo --active-probes, añade payloads de SSRF/SQLi/"
                               "XSS ciego con un subdominio único por intento hacia este dominio "
                               "— revisa tú mismo el panel del receptor para confirmar cuál llegó")
+    parser.add_argument("--oob-server", type=argparse_oob_server,
+                         metavar="https://requestrepo.com",
+                         help="Como --oob-domain, pero automático: crea una sesión real contra "
+                              "un servidor compatible con la API v2 de requestrepo (la instancia "
+                              "pública o una autoalojada), usa su dominio único y, al terminar, "
+                              "consulta qué marcadores recibieron una interacción real — esos "
+                              "hallazgos suben a HIGH/CERTAIN solos. No se combina con "
+                              "--oob-domain")
     return parser
 
 
@@ -960,30 +1081,44 @@ def render_summary(result: ScanResult) -> None:
                 f"timeout a los {config.WPSCAN_TIMEOUT_DEFAULT}s[/yellow]"
             )
 
-def main() -> None:
-    # El banner va ANTES de parsear: si falta `target` o se pasa -h/--help,
-    # argparse corta la ejecución dentro de parse_args() y nunca llegaría
-    # a imprimirse si estuviera después.
-    print_banner()
-    args = build_argparser().parse_args()
+def read_targets_file(path: str) -> list[str]:
+    """Un dominio por línea para `--targets-file`; líneas vacías y las que
+    empiezan por '#' se ignoran. Resiliente: un fichero inexistente no
+    rompe nada más que el propio arranque del modo batch (se informa y se
+    sale, igual que un `--scope` mal formado).
+    """
+    try:
+        lines = Path(path).read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return []
+    # dict.fromkeys: deduplica conservando el orden. Un dominio repetido en el
+    # fichero se escaneaba dos veces y, si ambas pasadas terminaban en el mismo
+    # segundo, la segunda sobrescribía la carpeta de reporte de la primera
+    # (`write_reports` usa target + timestamp a segundos, con exist_ok=True).
+    return list(dict.fromkeys(
+        ln.strip() for ln in lines if ln.strip() and not ln.strip().startswith("#")
+    ))
 
-    if args.no_osv:
-        config.OSV_ENABLED = False
 
-    if args.cookie2 and not args.cookie:
-        console.print("[bold red][!] --cookie2 requiere --cookie (es la sesión A contra la que comparar)[/bold red]")
-        sys.exit(2)
-
+def run_single_target(args: argparse.Namespace, target: str) -> int:
+    """Todo el flujo de un escaneo individual contra `target`: cliente(s)
+    HTTP, fases 1/2, priorización de CVEs y reportes. Devuelve el código
+    de salida de ESTE target (0 = sin incidencias de ejecución — no tiene
+    que ver con si se encontraron vulnerabilidades). Extraído del antiguo
+    cuerpo de `main()` para que el modo batch (`--targets-file`) pueda
+    repetirlo una vez por dominio, con su propio cliente/reporte, sin
+    duplicar nada.
+    """
     auth = args.cookie  # None si no se pasó --cookie
     scope_rules = args.scope or EMPTY_SCOPE
-    client = HttpClient(auth=auth, scope_domain=args.target if auth else None, proxy=args.proxy,
+    client = HttpClient(auth=auth, scope_domain=target if auth else None, proxy=args.proxy,
                         rate_limit=args.rate_limit, scope_rules=scope_rules)
     client2 = None
     if args.cookie2:
-        client2 = HttpClient(auth=args.cookie2, scope_domain=args.target, proxy=args.proxy,
+        client2 = HttpClient(auth=args.cookie2, scope_domain=target, proxy=args.proxy,
                              rate_limit=args.rate_limit, scope_rules=scope_rules)
     active_probes_on = args.active_probes or args.param is not None
-    result = ScanResult(target=args.target, mode="subdomain" if args.subdomain else "full",
+    result = ScanResult(target=target, mode="subdomain" if args.subdomain else "full",
                         authenticated=auth is not None,
                         cookie_names=auth.names if auth else [],
                         active_probes_used=active_probes_on)
@@ -1013,7 +1148,24 @@ def main() -> None:
             f"{len(scope_rules.excluded_hosts)} host(s) y {len(scope_rules.excluded_paths)} "
             "ruta(s) excluidos (más las rutas de logout, siempre excluidas)\n"
         )
-    if args.oob_domain:
+
+    oob_domain = args.oob_domain
+    oob_session = None
+    if args.oob_server:
+        with console.status(f"[cyan]Creando sesión OOB en {args.oob_server}...[/cyan]"):
+            oob_session = oob_provider.create_session(client, args.oob_server)
+        if oob_session:
+            oob_domain = oob_session["domain"]
+            console.print(
+                f"[bold cyan][!] Sesión OOB creada en --oob-server[/bold cyan] — dominio único: "
+                f"[bold]{oob_domain}[/bold] (los hallazgos confirmados suben solos a HIGH/CERTAIN)\n"
+            )
+        else:
+            console.print(
+                f"[yellow][-] No se pudo crear una sesión en --oob-server {args.oob_server} — "
+                "confirmación OOB desactivada para este escaneo[/yellow]\n"
+            )
+    elif args.oob_domain:
         console.print(
             f"[bold cyan][!] --oob-domain {args.oob_domain}[/bold cyan] — revisa tú mismo el panel "
             "de tu receptor OOB para confirmar qué marcador llegó\n"
@@ -1024,11 +1176,19 @@ def main() -> None:
         run_phase1(client, result, args.subdomain)
         run_phase2(client, result, args.subdomain,
                    deep=args.deep, use_nuclei=args.nuclei or args.deep,
-                   active_probes_on=args.active_probes or args.param is not None,
+                   active_probes_on=active_probes_on,
                    manual_param=args.param, api_fuzz_on=not args.no_api_fuzz,
                    proxy=args.proxy, archive_enabled=not args.no_archive,
                    rate_limit=args.rate_limit, scope_rules=scope_rules,
-                   client2=client2, oob_domain=args.oob_domain)
+                   client2=client2, oob_domain=oob_domain,
+                   oob_server=args.oob_server, oob_session=oob_session)
+
+        # Correlación entre módulos que no pueden verse entre sí durante la
+        # Fase 2 (cada uno evalúa un host a la vez): un subdominio arbitrario
+        # aceptado por CORS + un takeover confirmado en alguno de los
+        # subdominios reales es explotación directa. Igual que cve_intel,
+        # corre una vez que result.hosts está completo.
+        cors.correlate_with_takeover(result)
 
         if config.CVE_INTEL_ENABLED and not args.no_cve_intel:
             cve_intel.enrich(client, result)
@@ -1065,8 +1225,73 @@ def main() -> None:
             except OSError as exc:
                 console.print(f"[red][!] No se pudo escribir el reporte: {exc}[/red]")
 
-    if exit_code:
-        sys.exit(exit_code)
+    return exit_code
+
+
+def main() -> None:
+    # El banner va ANTES de parsear: si falta `target` o se pasa -h/--help,
+    # argparse corta la ejecución dentro de parse_args() y nunca llegaría
+    # a imprimirse si estuviera después.
+    print_banner()
+    args = build_argparser().parse_args()
+
+    if args.no_osv:
+        config.OSV_ENABLED = False
+
+    if bool(args.target) == bool(args.targets_file):
+        console.print(
+            "[bold red][!] Indica exactamente uno: un target o --targets-file[/bold red]"
+        )
+        sys.exit(2)
+
+    if args.cookie2 and not args.cookie:
+        console.print("[bold red][!] --cookie2 requiere --cookie (es la sesión A contra la que comparar)[/bold red]")
+        sys.exit(2)
+
+    if args.oob_domain and args.oob_server:
+        console.print(
+            "[bold red][!] --oob-domain y --oob-server no se combinan — --oob-server ya genera "
+            "su propio dominio[/bold red]"
+        )
+        sys.exit(2)
+
+    if (args.oob_domain or args.oob_server) and not (args.active_probes or args.param):
+        console.print(
+            "[bold red][!] --oob-domain/--oob-server requiere --active-probes (o --param)[/bold red]"
+        )
+        sys.exit(2)
+
+    if args.targets_file and args.param is not None:
+        # --param fija UNA URL concreta como único objetivo de las sondas: en
+        # modo batch se habría lanzado contra esa misma URL una vez por cada
+        # dominio de la lista (y nunca contra los endpoints de cada uno).
+        console.print(
+            "[bold red][!] --param apunta a una URL concreta y no se combina con "
+            "--targets-file — usa --active-probes para sondear cada objetivo[/bold red]"
+        )
+        sys.exit(2)
+
+    if args.targets_file:
+        targets = read_targets_file(args.targets_file)
+        if not targets:
+            console.print(
+                f"[bold red][!] {args.targets_file} no contiene ningún dominio válido[/bold red]"
+            )
+            sys.exit(2)
+        console.print(
+            f"[bold cyan][!] Modo batch: {len(targets)} objetivo(s) desde "
+            f"{args.targets_file}[/bold cyan]\n"
+        )
+        worst_exit = 0
+        for i, target in enumerate(targets, 1):
+            console.rule(f"[bold]Objetivo {i}/{len(targets)}: {target}[/bold]")
+            worst_exit = max(worst_exit, run_single_target(args, target))
+        if worst_exit:
+            sys.exit(worst_exit)
+    else:
+        exit_code = run_single_target(args, args.target)
+        if exit_code:
+            sys.exit(exit_code)
 
 
 if __name__ == "__main__":

@@ -66,3 +66,20 @@ def test_parse_scope_file_rejects_missing_colon(tmp_path):
 def test_parse_scope_file_missing_file_raises_oserror(tmp_path):
     with pytest.raises(OSError):
         parse_scope_file(str(tmp_path / "does-not-exist.txt"))
+
+
+def test_default_logout_protection_covers_extension_logoff_and_prefixed_variants():
+    for path in ("/logout.php", "/logoff", "/log_out", "/signoff", "/api/logout",
+                 "/auth/signout", "/user/logout/now", "/account/logoff"):
+        assert EMPTY_SCOPE.path_allowed(path) is False, path
+    for path in ("/my-account", "/login", "/logs", "/catalog", "/blog/out"):
+        assert EMPTY_SCOPE.path_allowed(path) is True, path
+
+
+def test_filter_wordlist_lines_keeps_comments_and_splits_excluded():
+    from nexrecon.scope import filter_wordlist_lines
+    kept, dropped = filter_wordlist_lines(
+        ["# cabecera", "", "admin", "logout", "/signout", "my-account"], EMPTY_SCOPE,
+    )
+    assert kept == ["# cabecera", "", "admin", "my-account"]
+    assert dropped == ["logout", "/signout"]

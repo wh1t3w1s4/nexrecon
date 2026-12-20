@@ -10,7 +10,7 @@ import re
 
 from packaging.version import InvalidVersion, Version
 
-from ..config import VULN_DB
+from ..config import TECH_ALIASES, VULN_DB
 from ..models import HostResult, Severity, VulnMatch
 
 # Punto-release con sufijo de letra, al estilo OpenSSL/Apache ("1.0.1g",
@@ -44,10 +44,18 @@ def _parse_version(raw: str) -> Version | None:
         return None
 
 
-def check_technologies(host: HostResult) -> list[VulnMatch]:
+def check_technologies(host: HostResult, only_techs: set[str] | None = None) -> list[VulnMatch]:
+    """`only_techs` (opcional): restringe el cruce a esas tecnologías en vez
+    de `host.technologies` entero — pensado para una segunda pasada tras
+    `endpoint_discovery` (que puede ampliar `host.technologies` con una
+    detección por banner de JS posterior a la primera pasada de whatweb),
+    sin volver a generar hallazgos duplicados para lo que ya se comprobó.
+    """
     matches: list[VulnMatch] = []
 
     for tech, detected_raw in host.technologies.items():
+        if only_techs is not None and tech not in only_techs:
+            continue
         version_str = _clean_version(detected_raw)
         if not version_str:
             continue
@@ -55,8 +63,9 @@ def check_technologies(host: HostResult) -> list[VulnMatch]:
         if detected is None:
             continue
 
+        tech_names = {tech.lower(), TECH_ALIASES.get(tech.lower(), tech.lower())}
         for entry in VULN_DB:
-            if entry.technology.lower() != tech.lower():
+            if entry.technology.lower() not in tech_names:
                 continue
             if entry.branch_prefix and not version_str.startswith(entry.branch_prefix):
                 continue

@@ -19,8 +19,12 @@ mano hacia el objetivo: `HttpClient.request()` (nunca a las consultas a
 terceros — scope es, por definición, un concepto sobre EL OBJETIVO). Los
 binarios externos (ffuf/nuclei/wpscan/whatweb) no pasan por ahí: la
 exclusión de HOST se hace antes, en `cli.py`, sin llegar a invocarlos para
-ese host; la exclusión de RUTA dentro del propio fuzzing de ffuf no está
-cubierta — limitación conocida, documentada en el README.
+ese host. La exclusión de RUTA dentro del fuzzing de ffuf se aplica
+filtrando la propia wordlist antes de lanzarlo (`fuzzing.run_ffuf` con
+`scope_rules`, ver `filter_wordlist_lines`) — siempre que haya `--cookie`
+(un `/logout` pisado por ffuf invalidaba la sesión en el servidor ANTES de
+que endpoint_discovery llegara a usarla) o reglas `path:` de `--scope`.
+nuclei/wpscan/whatweb siguen sin cubrir a nivel de ruta.
 """
 from __future__ import annotations
 
@@ -31,6 +35,20 @@ from urllib.parse import urlparse
 DEFAULT_EXCLUDED_PATHS = (
     "/logout", "/logout/*", "/signout", "/sign-out", "/log-out",
     "/j_spring_security_logout",
+    # Ampliación (solo se añade): variantes con extensión (`logout.php`),
+    # `logoff`/`signoff` y las mismas rutas bajo un prefijo (`/api/logout`,
+    # `/auth/signout`...). `fnmatch` deja que `*` cruce `/`, así que
+    # `*/logout` cubre cualquier profundidad.
+    "/logout.*", "/logoff", "/logoff.*", "/log_out", "/sign_out", "/signoff",
+    "/signout.*",
+    "*/logout", "*/logout/*", "*/logout.*", "*/logoff", "*/signout", "*/sign-out",
+    "*/log-out", "*/log_out", "*/sign_out",
+    # Segunda ampliación (solo se añade): variantes bajo prefijo que faltaban
+    # respecto a las de la raíz (`/Account/LogOff` de ASP.NET MVC, `/auth/signoff`,
+    # `/api/signout.json`...). La comparación con estas rutas por defecto es
+    # además insensible a mayúsculas — ver `ScopeRules.path_allowed`.
+    "*/logoff/*", "*/logoff.*", "*/signoff", "*/signoff/*", "*/signoff.*",
+    "*/signout/*", "*/signout.*",
 )
 
 
@@ -46,7 +64,20 @@ class ScopeRules:
     def path_allowed(self, path: str) -> bool:
         path = path or "/"
         all_excluded = (*DEFAULT_EXCLUDED_PATHS, *self.excluded_paths)
-        return not any(fnmatch.fnmatch(path, pat) for pat in all_excluded)
+        if any(fnmatch.fnmatch(path, pat) for pat in all_excluded):
+            return False
+        # Ampliación aditiva (lo de arriba se mantiene tal cual): las rutas de
+        # logout POR DEFECTO se comparan también sin distinguir mayúsculas y sin
+        # barra final. Antes `/Account/LogOff` (plantilla por defecto de ASP.NET
+        # MVC), `/Logout` o `/logoff/` pasaban el filtro y cerraban la sesión
+        # de `--cookie` igual que `/logout`. Las reglas del usuario (`--scope`)
+        # siguen comparándose tal cual las escribió.
+        lowered = path.lower()
+        candidates = {lowered, lowered.rstrip("/") or "/"}
+        return not any(
+            fnmatch.fnmatchcase(candidate, pat)
+            for candidate in candidates for pat in DEFAULT_EXCLUDED_PATHS
+        )
 
     def url_allowed(self, url: str) -> bool:
         parsed = urlparse(url)
@@ -80,3 +111,26 @@ def parse_scope_file(path: str) -> ScopeRules:
             else:
                 raise ValueError(f"línea inválida (prefijo desconocido {kind!r}): {raw_line!r}")
     return ScopeRules(excluded_hosts=tuple(hosts), excluded_paths=tuple(paths))
+
+
+def filter_wordlist_lines(lines: list[str], rules: ScopeRules) -> tuple[list[str], list[str]]:
+    """Separa las palabras de una wordlist de fuzzing (`{base}/FUZZ`) en
+    (permitidas, excluidas) según `rules.path_allowed("/" + palabra)`.
+
+    Los comentarios (`#...`) y las líneas vacías se conservan tal cual
+    (ffuf ya los ignora con `-ic`). Pensado para wordlists que anclan en la
+    raíz, como common.txt/big.txt/api-endpoints.txt.
+    """
+    kept: list[str] = []
+    dropped: list[str] = []
+    for line in lines:
+        word = line.strip()
+        if not word or word.startswith("#"):
+            kept.append(line)
+            continue
+        path = "/" + word.lstrip("/")
+        if rules.path_allowed(path.split("?", 1)[0]):
+            kept.append(line)
+        else:
+            dropped.append(word)
+    return kept, dropped

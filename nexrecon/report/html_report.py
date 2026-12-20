@@ -87,11 +87,19 @@ def _evidence_block(evidence) -> str:
 def _finding_item(hostname: str, finding: Finding) -> str:
     module_tag = f'<span class="tag">{_e(finding.module)}</span>' if finding.module else ""
     detail = f'<div class="detail">{_e(finding.detail)}</div>' if finding.detail else ""
-    ref = (
-        f'<div class="ref"><a href="{_e(finding.reference)}" rel="noopener noreferrer">'
-        f'{_e(finding.reference)}</a></div>'
-        if finding.reference else ""
-    )
+    # `reference` puede venir de datos de terceros (p. ej. el primer enlace de
+    # una entrada de OSV.dev): `_e()` escapa el texto pero no impide que un
+    # `javascript:`/`data:` sea un enlace clicable. Solo http(s) se enlaza;
+    # cualquier otra cosa se muestra como texto plano.
+    if finding.reference and finding.reference.strip().lower().startswith(("http://", "https://")):
+        ref = (
+            f'<div class="ref"><a href="{_e(finding.reference)}" rel="noopener noreferrer">'
+            f'{_e(finding.reference)}</a></div>'
+        )
+    elif finding.reference:
+        ref = f'<div class="ref"><code>{_e(finding.reference)}</code></div>'
+    else:
+        ref = ""
     evidence = _evidence_block(finding.evidence)
     return (
         f'<li class="finding" data-sev="{finding.severity.value}" '

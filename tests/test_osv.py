@@ -115,6 +115,59 @@ def test_enrich_skips_technology_without_version():
     assert client.calls == []
 
 
+# ---------------------------------- ampliación PyPI/Packagist (Werkzeug/Drupal/phpMyAdmin)
+
+def test_enrich_queries_pypi_for_werkzeug_with_real_version():
+    client = FakeOsvClient(response_text='{"vulns": []}')
+    host = HostResult(hostname="t.example")
+    host.technologies = {"Werkzeug": "0.16.1"}
+
+    osv.enrich(client, host, static_cves=set())
+    assert client.calls[0]["json_body"] == {
+        "version": "0.16.1", "package": {"name": "werkzeug", "ecosystem": "PyPI"},
+    }
+
+
+def test_enrich_queries_packagist_for_drupal_and_phpmyadmin():
+    client = FakeOsvClient(response_text='{"vulns": []}')
+    host = HostResult(hostname="t.example")
+    host.technologies = {"Drupal": "9.1.3", "phpMyAdmin": "4.9.0"}
+
+    osv.enrich(client, host, static_cves=set())
+    ecosystems = {c["json_body"]["package"]["ecosystem"] for c in client.calls}
+    packages = {c["json_body"]["package"]["name"] for c in client.calls}
+    assert ecosystems == {"Packagist"}
+    assert packages == {"drupal/core", "phpmyadmin/phpmyadmin"}
+
+
+def test_enrich_only_techs_restricts_the_query_to_the_given_names(monkeypatch):
+    monkeypatch.setattr(osv, "_cache", {})
+    client = FakeOsvClient(response_text='{"vulns": []}')
+    host = HostResult(hostname="t.example")
+    host.technologies = {"jQuery": "1.7.0", "Drupal": "9.1.3"}
+
+    osv.enrich(client, host, static_cves=set(), only_techs={"jQuery"})
+    packages = {c["json_body"]["package"]["name"] for c in client.calls}
+    assert packages == {"jquery"}
+
+
+def test_enrich_skips_frameworks_without_reliable_version_detection():
+    # Django/Laravel/Symfony/CodeIgniter/Struts2/Spring-Framework: sus
+    # plugins de whatweb no extraen una versión real comparable (verificado
+    # contra el código fuente de whatweb) — deliberadamente NO están en
+    # OSV_ECOSYSTEM_MAP, así que nunca deben generar una consulta de red.
+    client = FakeOsvClient(response_text='{"vulns": []}')
+    host = HostResult(hostname="t.example")
+    host.technologies = {
+        "Django": "4.2.0", "Laravel": "10.0.0", "Symfony": "6.3.0",
+        "CodeIgniter": "4.3.0", "Apache-Struts": "2", "Spring-Framework": "",
+    }
+
+    matches = osv.enrich(client, host, static_cves=set())
+    assert matches == []
+    assert client.calls == []
+
+
 def test_cache_avoids_repeated_network_calls(monkeypatch):
     monkeypatch.setattr(osv, "_cache", {})
     client = FakeOsvClient(response_text=JQUERY_1_7_RESPONSE)

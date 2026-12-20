@@ -46,7 +46,9 @@ def run_nuclei(url: str, timeout: int = config.NUCLEI_MAX_SECONDS,
     if proxy:
         cmd += ["-proxy", proxy]
     if rate_limit:
-        cmd += ["-rate-limit", str(int(rate_limit))]
+        # max(1, ...): igual que ffuf en fuzzing.run_ffuf — un --rate-limit < 1
+        # se truncaba a 0, que nuclei no interpreta como "lo más lento posible".
+        cmd += ["-rate-limit", str(max(1, int(rate_limit)))]
     try:
         proc = subprocess.run(
             cmd,

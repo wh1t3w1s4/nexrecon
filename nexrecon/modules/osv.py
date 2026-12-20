@@ -127,13 +127,20 @@ def _cached_query(client: HttpClient, ecosystem: str, package: str, version: str
     return _cache[key]
 
 
-def enrich(client: HttpClient, host: HostResult, static_cves: set[str]) -> list[VulnMatch]:
+def enrich(client: HttpClient, host: HostResult, static_cves: set[str],
+          only_techs: set[str] | None = None) -> list[VulnMatch]:
     """Devuelve `VulnMatch` nuevos (no ya cubiertos por `static_cves`, los
     CVEs que VULN_DB ya emparejó) y añade el `Finding` correspondiente.
+
+    `only_techs` (opcional): mismo propósito que en `vuln_db.check_technologies`
+    — restringe el cruce a esas tecnologías, para una segunda pasada tras
+    `endpoint_discovery` sin repetir lo que la primera ya cubrió.
     """
     matches: list[VulnMatch] = []
 
     for tech, raw_version in host.technologies.items():
+        if only_techs is not None and tech not in only_techs:
+            continue
         mapping = config.OSV_ECOSYSTEM_MAP.get(tech.lower())
         if not mapping:
             continue
