@@ -59,7 +59,7 @@ console = Console()
 
 
 def print_banner() -> None:
-    console.print("[bold cyan]Nexrecon[/bold cyan] [yellow]v0.6.0[/yellow] — by w1s4\n")
+    console.print("[bold cyan]Nexrecon[/bold cyan] [yellow]v0.6.1[/yellow] — by w1s4\n")
 
 
 def detect_protocol(client: HttpClient, domain: str) -> str | None:

@@ -107,7 +107,9 @@ python3 -m nexrecon.cli ejemplo.com
 - `--active-probes`: sondas de detección (no explotación) de SQLi (error-based,
   boolean-blind y time-based), XSS reflejado, SSTI (varios motores de
   plantillas), IDOR (en un parámetro O en el propio ID de la ruta, estilo
-  REST: `/orders/4`), open redirect, LFI y candidatos a SSRF sobre los
+  REST: `/orders/4`), open redirect, LFI, inyección de comandos del sistema
+  (marcador único con varios separadores/operadores de shell, incluido un
+  bypass de filtro de espacio con `${IFS}`) y candidatos a SSRF sobre los
   endpoints descubiertos, respetando el método y el tipo de body real de
   cada uno (form/JSON). Cada hallazgo lleva una PoC reproducible (petición
   exacta + fragmento de respuesta) como comando `curl` listo para copiar

@@ -28,6 +28,8 @@ Técnicas, severidad y confianza acordadas:
             sin seguir la redirección; HIGH si el parámetro es OAuth-like)
   - LFI/path traversal (firma de /etc/passwd o windows/win.ini ausente     HIGH / CERTAIN
             en la respuesta base)
+  - Command injection (marcador único de un echo inyectado con varios      CRITICAL / CERTAIN
+            separadores/operadores de shell — ver `_CMD_INJECTION_PAYLOADS`)
   - SSRF    (solo nombre/valor de parámetro con forma de URL, SIN payload  INFO/LOW, TENTATIVE
             activo salvo que el propio usuario use un receptor OOB a mano)
 
@@ -531,6 +533,48 @@ def _probe_lfi(client: HttpClient, ep: Endpoint, name: str, value: str,
     return []
 
 
+# --------------------------------------------------- command injection
+
+# Marcador único (como XSS/open redirect), no una firma de salida fija
+# (whoami, id...) — cero ambigüedad y nada que un backend "normal" pueda
+# producir por casualidad. Payloads construidos SOLO con caracteres
+# literales de shell, nunca con secuencias %XX ya codificadas: `requests`
+# codifica el valor del parámetro una vez, así que un "%0a" en el payload
+# llegaría como "%250a" en la petición real y el backend lo vería como
+# texto literal "%0a", no como un salto de línea — el mismo motivo por el
+# que el bypass "URL-encoded" de `_LFI_PAYLOADS` tampoco llega a decodificar
+# nunca del todo (hueco conocido de ese módulo, no se toca aquí).
+_CMD_INJECTION_PAYLOADS = (
+    "; echo {marker}",        # separador clásico de comandos (sh/bash)
+    "| echo {marker}",        # pipe
+    "`echo {marker}`",        # backticks — sigue funcionando si ';'/'|' están filtrados
+    "$(echo {marker})",       # command substitution, mismo motivo que las backticks
+    ";echo${{IFS}}{marker}",  # bypass de filtro de ESPACIO: ${IFS} hace de espacio en sh/bash
+)
+
+
+def _probe_command_injection(client: HttpClient, ep: Endpoint, name: str, value: str,
+                             baseline: FetchResult) -> list[Finding]:
+    marker = f"nxrcmd{uuid.uuid4().hex[:10]}"
+    for template in _CMD_INJECTION_PAYLOADS:
+        suffix = template.format(marker=marker)
+        params = {**ep.params, name: value + suffix}
+        res = _send(client, ep, params)
+        if res and marker in res.text and marker not in baseline.text:
+            return [_finding(
+                f"Posible inyección de comandos del sistema en parámetro '{name}'",
+                Severity.CRITICAL, ep, name,
+                f"El payload {suffix!r} hizo que el marcador único {marker!r} apareciera en "
+                "la respuesta (ausente en la petición base) — el servidor ejecuta parte de "
+                "la entrada como comando del sistema. Verificar manualmente con cuidado, en "
+                "un entorno autorizado; no se ha intentado ejecutar nada más allá de un echo "
+                "inocuo.",
+                confidence=Confidence.CERTAIN,
+                evidence=_evidence(client, ep, params, res),
+            )]
+    return []
+
+
 # ----------------------------------------------------------------- runner
 
 def probe_endpoint(client: HttpClient, ep: Endpoint, authenticated: bool) -> list[Finding]:
@@ -571,6 +615,7 @@ def probe_endpoint(client: HttpClient, ep: Endpoint, authenticated: bool) -> lis
         findings += _probe_ssti(client, ep, name, value, baseline)
         findings += _probe_open_redirect(client, ep, name, value, baseline)
         findings += _probe_lfi(client, ep, name, value, baseline)
+        findings += _probe_command_injection(client, ep, name, value, baseline)
     if testable:
         findings += _probe_idor(client, ep, baseline, authenticated)
     if path_id:

@@ -346,6 +346,61 @@ def test_lfi_windows_variant_detected():
     assert any("LFI" in f.title for f in findings)
 
 
+# ---------------------------------------------- command injection (RCE)
+
+def _simulate_shell(value: str, blocked_chars: tuple[str, ...] = ()) -> str | None:
+    """Simula un backend que ejecuta `value` en un shell: devuelve el
+    marcador si ninguno de los `blocked_chars` aparece en el payload (un
+    filtro de verdad lo rechazaría antes de llegar al shell), None si no."""
+    import re
+    if any(ch in value for ch in blocked_chars):
+        return None
+    m = re.search(r"nxrcmd[0-9a-f]{10}", value)
+    return m.group(0) if m else None
+
+
+def test_command_injection_detected_on_classic_separator():
+    def responder(method, url, params):
+        marker = _simulate_shell(params.get("cmd", ""))
+        return ok(marker or "sin salida")
+    client = FakeClient(responder)
+    findings = ap.probe_endpoint(client, ep({"cmd": "hey"}), authenticated=False)
+    hits = [f for f in findings if "comandos del sistema" in f.title]
+    assert len(hits) == 1
+    assert hits[0].severity == Severity.CRITICAL
+    assert hits[0].confidence == Confidence.CERTAIN
+    assert hits[0].evidence is not None
+
+
+def test_command_injection_not_flagged_when_nothing_executes():
+    client = FakeClient(lambda m, u, p: ok("cowsay: comando no encontrado"))
+    findings = ap.probe_endpoint(client, ep({"cmd": "hey"}), authenticated=False)
+    assert not any("comandos del sistema" in f.title for f in findings)
+
+
+def test_command_injection_bypass_when_semicolon_and_pipe_filtered():
+    def responder(method, url, params):
+        marker = _simulate_shell(params.get("cmd", ""), blocked_chars=(";", "|"))
+        return ok(marker or "sin salida")
+    client = FakeClient(responder)
+    findings = ap.probe_endpoint(client, ep({"cmd": "hey"}), authenticated=False)
+    # backticks / $(...) siguen funcionando aunque ';' y '|' estén bloqueados
+    assert any("comandos del sistema" in f.title for f in findings)
+
+
+def test_command_injection_bypass_when_space_filtered():
+    def responder(method, url, params):
+        val = params.get("cmd", "")
+        if " " in val:
+            return ok("bloqueado: espacio no permitido")
+        marker = _simulate_shell(val)
+        return ok(marker or "sin salida")
+    client = FakeClient(responder)
+    findings = ap.probe_endpoint(client, ep({"cmd": "hey"}), authenticated=False)
+    # solo la variante con ${IFS} (sin espacio literal) sobrevive a ese filtro
+    assert any("comandos del sistema" in f.title for f in findings)
+
+
 # --------------------------------------------------------- Evidence (PoC)
 
 def test_sqli_finding_carries_reproducible_evidence():
